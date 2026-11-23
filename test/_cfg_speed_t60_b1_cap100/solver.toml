@@ -52,12 +52,12 @@ mip_rel_gap = 0.001       # MIP 相对 gap 容忍（0.1%）
 mip_time_limit = 5.0     # 单次 MIP 时限（秒）；到时限但有可行解就采用
 
 [output]
-tag = "speed_t60_b1_cap150"
+tag = "speed_t60_b1_cap100"
 results_root = "results"
 
 [cut_cap]
 enabled = true
-per_stage = 150
+per_stage = 100
 policy = "nd_oldest"
 min_keep = 1
 batch = 10

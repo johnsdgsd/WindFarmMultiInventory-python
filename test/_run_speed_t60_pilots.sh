@@ -11,7 +11,7 @@ RUN_TAG="${RUN_TAG:-pilot}"
 ARMS=("$@")
 if [ ${#ARMS[@]} -eq 0 ]; then
   ARMS=(base e1_lift_lp e2_lift_prev e3_lift_round e4_lp600 e5_lp1200 \
-        b1_cap150 a2_scan20 a1_block10 c1_qperturb d1_fstart_prev)
+        b1_cap100 a2_scan20 a1_block10 c1_qperturb d1_fstart_prev)
 fi
 LOG="test/_run_speed_t60_${RUN_TAG}.log"
 : > "$LOG"

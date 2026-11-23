@@ -36,10 +36,10 @@ ARMS = {
     "e5_lp1200": LIFT_HEAD + (
         'warm_start = "lp"\nschedule = "lp_then_lift"\n'
         'lp_warmup_s = 1200.0\nlp_warmup_iters = 0\n'),
-    "b1_cap150": """
+    "b1_cap100": """
 [cut_cap]
 enabled = true
-per_stage = 150
+per_stage = 100
 policy = "nd_oldest"
 min_keep = 1
 batch = 10
