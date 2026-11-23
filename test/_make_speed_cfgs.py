@@ -36,6 +36,19 @@ ARMS = {
     "e5_lp1200": LIFT_HEAD + (
         'warm_start = "lp"\nschedule = "lp_then_lift"\n'
         'lp_warmup_s = 1200.0\nlp_warmup_iters = 0\n'),
+    "e6_exact_prev": (
+        LIFT_HEAD.replace('value = "best_bnd"', 'value = "exact"')
+        .replace("time_limit = 0.05", "time_limit = 2.0")
+        .replace("rel_gap = 1e-9", "rel_gap = 0.0")
+        + 'warm_start = "prev"\nwarm_cache = true\n'
+          'warm_cache_max = 512\nschedule = "always"\n'),
+    "e7_exact_prev100": (
+        LIFT_HEAD.replace('value = "best_bnd"', 'value = "exact"')
+        .replace("time_limit = 0.05", "time_limit = 2.0")
+        .replace("rel_gap = 1e-9", "rel_gap = 0.0")
+        .replace("scene_count = 30", "scene_count = 100")
+        + 'warm_start = "prev"\nwarm_cache = true\n'
+          'warm_cache_max = 512\nschedule = "always"\n'),
     "b1_cap100": """
 [cut_cap]
 enabled = true
