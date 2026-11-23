@@ -340,7 +340,8 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
             # backward：每个阶段对试探状态各枚举场景，生成割
             t_bwd0 = time.perf_counter()
             new_cuts = [[] for _ in range(T + 2)]
-            lift_stats = {"n_cuts": 0, "n_mip": 0, "n_fb": 0, "gain_sum": 0.0}
+            lift_stats = {"n_cuts": 0, "n_mip": 0, "n_fb": 0,
+                          "gain_sum": 0.0, "time_s": 0.0}
             inds = _scene_indices(cfg, round_id, len(prob.pool))
             scan_stages, scan_full = backward_scan_stages(
                 T, round_id, wid, cfg)
@@ -431,8 +432,11 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                                 safety_margin=lift_margin, value=lift_value,
                                 warm_values=warm_vals, warm_source=warm_src)
                             linfo = sub.last_lift_info
-                            if linfo is not None and linfo.get("start_ok"):
-                                lift_stats_warm["ok"] += 1
+                            if linfo is not None:
+                                lift_stats["time_s"] += float(
+                                    linfo.get("elapsed", 0.0) or 0.0)
+                                if linfo.get("start_ok"):
+                                    lift_stats_warm["ok"] += 1
                             if nu is None:
                                 nu = lp_obj - float(beta_j @ xb)
                                 lift_stats["n_fb"] += 1
@@ -557,6 +561,7 @@ class AsyncIterationEngine:
         self.n_lift_warm_attempt = 0
         self.n_lift_warm_used = 0
         self.n_lift_warm_ok = 0
+        self.n_lift_time_s = 0.0
         self.n_block_syncs = 0
         self._stage_block_static = int(getattr(
             cfg, "stage_block_size", 0) or 0)
@@ -965,6 +970,7 @@ class AsyncIterationEngine:
                     "n_lift_cuts": self.n_lift_cuts,
                     "n_lift_mip": self.n_lift_mip,
                     "n_fallback": self.n_lift_fallback,
+                    "lift_time_s": self.n_lift_time_s,
                     "warm_start": str(getattr(self.cut_lift_cfg,
                                              "warm_start", "lp")),
                     "schedule": str(getattr(self.cut_lift_cfg,
@@ -1032,6 +1038,7 @@ class AsyncIterationEngine:
                 self.last_iter = max(self.last_iter, int(k))
                 lift_used = int(lift_stats.get("n_cuts", 0)) > 0
                 lift_gain = float(lift_stats.get("gain_sum", 0.0))
+                self.n_lift_time_s += float(lift_stats.get("time_s", 0.0))
                 self.n_lift_warm_attempt += int(
                     lift_stats.get("warm_attempt", 0))
                 self.n_lift_warm_used += int(lift_stats.get("warm_used", 0))
@@ -1077,6 +1084,7 @@ class AsyncIterationEngine:
                        "sync_skipped": int(sync_stats.get("skipped", 0)),
                        "lift_used": bool(lift_used),
                        "lift_gain": lift_gain,
+                       "lift_time_s": float(lift_stats.get("time_s", 0.0)),
                        "lift_fallback": int(lift_stats.get("n_fb", 0))}
                 history.append(rec)
                 if self.on_iter is not None:

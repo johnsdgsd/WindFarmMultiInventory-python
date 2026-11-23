@@ -67,6 +67,7 @@ def summarize(d: Path):
         "n_lift_cuts": int(meta.get("cut_lift", {}).get("n_lift_cuts", 0) or 0),
         "n_lift_mip": int(meta.get("cut_lift", {}).get("n_lift_mip", 0) or 0),
         "n_fb": int(meta.get("cut_lift", {}).get("n_fallback", 0) or 0),
+        "lift_s": float(meta.get("cut_lift", {}).get("lift_time_s", 0) or 0),
         "warm_attempt": int(meta.get("cut_lift", {}).get("n_warm_attempt", 0) or 0),
         "warm_used": int(meta.get("cut_lift", {}).get("n_warm_used", 0) or 0),
         "warm_ok": int(meta.get("cut_lift", {}).get("n_warm_ok", 0) or 0),
@@ -97,7 +98,7 @@ def main():
         rows.append(s)
     keys = ["dir", "iters", "lb_1800", "lb_3600", "lb_final", "t_28500",
             "t_28800", "lb_strict", "active", "all_cuts", "n_lift_cuts",
-            "n_lift_mip", "n_fb", "warm_attempt", "warm_used", "warm_ok",
+            "n_lift_mip", "n_fb", "lift_s", "warm_attempt", "warm_used", "warm_ok",
             "fwd_s", "bwd_s", "merge_s", "n_scanned", "fs_attempt",
             "fs_lp_extra", "fh_attempt", "fh_used", "fh_solves"]
     print("\t".join(keys))

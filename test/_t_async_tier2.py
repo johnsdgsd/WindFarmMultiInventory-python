@@ -77,7 +77,7 @@ def main():
         "n_scanned", "scan_full", "backlog",
         "fs_attempt", "fs_used", "fs_lp_extra",
         "fh_attempt", "fh_used", "fh_fail", "fh_solves",
-        "lift_used", "lift_gain", "lift_fallback",
+        "lift_used", "lift_gain", "lift_time_s", "lift_fallback",
     ]
     speed_f = open(d / "speed_metrics.csv", "w", newline="", encoding="utf-8")
     speed_w = csv.DictWriter(speed_f, fieldnames=speed_fields,
