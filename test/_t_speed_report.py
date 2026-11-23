@@ -20,7 +20,8 @@ def read_dir(d: Path):
                              float(parts[3]), float(parts[4])])
             except ValueError:
                 pass
-    rows.sort(key=lambda r: r[0])
+    # 异步完成顺序与 iteration 号不一致；LB-vs-墙钟必须按 time 排。
+    rows.sort(key=lambda r: r[3])
     speed = []
     sp = d / "speed_metrics.csv"
     if sp.exists():
@@ -54,8 +55,8 @@ def summarize(d: Path):
                                   for x in speed])) if speed else 0.0
     out = {
         "dir": d.name,
-        "iters": int(rows[-1][0]),
-        "wall": float(rows[-1][3]),
+        "iters": int(max(r[0] for r in rows)),
+        "wall": float(max(r[3] for r in rows)),
         "lb_final": float(rows[-1][2]),
         "lb_1800": max_lb_at(rows, 1800),
         "lb_3600": max_lb_at(rows, 3600),
