@@ -49,6 +49,17 @@ ARMS = {
         .replace("scene_count = 30", "scene_count = 60")
         + 'warm_start = "prev"\nwarm_cache = true\n'
           'warm_cache_max = 512\nschedule = "always"\n'),
+    "e8_all_exact_prev": (
+        LIFT_HEAD.replace('value = "best_bnd"', 'value = "exact"')
+        .replace("time_limit = 0.05", "time_limit = 0.2")
+        .replace("rel_gap = 1e-9", "rel_gap = 0.0")
+        .replace('scope = "selected"', 'scope = "all"')
+        .replace("lift_stages = [58, 59, 60]", "# lift_stages ignored for scope=all")
+        .replace("scene_count = 30", "scene_count = 3")
+        .replace("point_prob = 0.5", "point_prob = 0.25")
+        .replace("every = 5", "every = 10")
+        + 'warm_start = "prev"\nwarm_cache = true\n'
+          'warm_cache_max = 512\nschedule = "always"\n'),
     "b1_cap100": """
 [cut_cap]
 enabled = true
