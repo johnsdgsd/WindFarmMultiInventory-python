@@ -34,42 +34,13 @@ import numpy as np
 from coptpy import COPT, LinExpr, quicksum
 
 from utils import copt_env as ce
-from .transition import tail_cdf
+from .forward_heuristic import (HeuristicInfeasible,
+                                heuristic_step as forward_heuristic_step)
+from .qperturb_heuristic import qperturb_step as qperturb_stage
+from .transition import round_repair_n, tail_cdf
 
 CUT_EPS = 1e-12
 INF = COPT.INFINITY
-
-
-def round_repair_n(n, N, digits: int, repair_tol: float) -> np.ndarray:
-    """把 n 块 round 到 digits 位小数，并只修正不超过 repair_tol 的 Σn 超额。
-
-    逐格 round 后行和仍可能略超 N（多个分量各带 0.5e-digits 的舍入误差）。
-    这里从最大分量开始扣除超额，保证分量非负且 Σn ≤ N；超过 repair_tol 说明
-    不是数值残差，直接报错。不缩放、不改动 n 之外的状态分量。
-    """
-    nr = np.round(np.asarray(n, dtype=float), int(digits)).copy()
-    N = np.asarray(N, dtype=float)
-    excess = nr.sum(axis=1) - N
-    bad = excess > float(repair_tol) + 1e-12
-    if np.any(bad):
-        r = int(np.argmax(excess))
-        raise ValueError(
-            f"仓库 {r + 1} 期末 Σn={nr[r].sum():.12f} 超机队 "
-            f"{excess[r]:.3e} > state_repair_tol={repair_tol:g}")
-    for r in range(nr.shape[0]):
-        rem = float(excess[r])
-        if rem <= 1e-12:
-            continue
-        for j in np.argsort(-nr[r]):
-            if rem <= 1e-12:
-                break
-            take = min(float(nr[r, j]), rem)
-            nr[r, j] -= take
-            rem -= take
-        if rem > 1e-9:
-            raise ValueError(
-                f"仓库 {r + 1} 的 Σn 超额 {excess[r]:.3e} 无法从非负分量中扣除")
-    return nr
 
 
 def make_stage_subproblem(t, prob, cfg=None):
@@ -106,6 +77,7 @@ class StageSubproblem:
         self._obj = None
         self._last_mip = False
         self._last_lift_info = None
+        self._last_lift_values = None
         self._link_rows = {}
         self._tail_rows = {}
         self._row_sum_rows = {}
@@ -475,7 +447,16 @@ class StageSubproblem:
         return self
 
     # ---------------------------------------------------------------- 求解
-    def solve_mip(self) -> "StageSubproblem":
+    def solve_mip(self, start=None) -> "StageSubproblem":
+        if start is not None:
+            try:
+                vars_ = list(self.model.getVars())
+                vals = [float(v) for v in np.asarray(start, dtype=float).ravel()]
+                if len(vals) == len(vars_) and np.all(np.isfinite(vals)):
+                    self.model.setMipStart(vars_, vals)
+                    self.model.loadMipStart()
+            except Exception:
+                pass
         self._obj = ce.solve(self.model, mip=True)
         self._last_mip = True
         return self
@@ -483,6 +464,26 @@ class StageSubproblem:
     def solve_forward(self) -> "StageSubproblem":
         """前向策略：整数模式用 MIP，否则 LP。后向从不调用它。"""
         return self.solve_mip() if self.integer_enabled else self.solve_lp()
+
+    def qperturb_step(self, x, scene, *, rng=None):
+        """先解 base 前向问题，扰动 q 后固定 q 重解（旧启发式）。"""
+        if self.is_virtual:
+            raise RuntimeError("虚拟首阶段不走 q 扰动启发式")
+        return qperturb_stage(self, x, scene, rng=rng)
+
+    def heuristic_step(self, x, scene, *, stage_t=None, cuts_next=None,
+                       rng=None):
+        """SA 构造本阶段可行决策；不调用 LP/MIP。预期不可行返回 None。"""
+        if self.is_virtual:
+            raise RuntimeError("虚拟首阶段不走 SA 启发式")
+        try:
+            return forward_heuristic_step(
+                prob=self.prob_data,
+                t=int(self.t if stage_t is None else stage_t),
+                x=x, scene=scene, cfg=self.cfg,
+                cuts_next=cuts_next, rng=rng)
+        except HeuristicInfeasible:
+            return None
 
     def solve_lp(self) -> "StageSubproblem":
         if not self.is_virtual and self._scene is None:
@@ -514,7 +515,8 @@ class StageSubproblem:
 
     def solve_lift(self, pi, *, time_limit: float, rel_gap: float,
                    abs_gap: float = 0.0, safety_margin: float = 1e-6,
-                   value: str = "exact") -> float | None:
+                   value: str = "exact",
+                   warm_values=None, warm_source: str = "lp") -> float | None:
         """固定 LP 斜率 pi 的 Lagrangian 整数截距（Strengthened Benders）。
 
         解 min_{x_in free, integer} [f(z) - pi·x_in]；只临时释放 x_in 并
@@ -539,9 +541,22 @@ class StageSubproblem:
         ub = np.asarray(self.layout.upper(self.prob_data), dtype=float)
         cs = self.state_cost()
         xin = self.x_in
-        # LP/MIP 当前解作为释放状态后 MIP 的显式可行起点。
+        # 起点：默认当前 LP/MIP 解；也可由调用方给上一轮 lift 解等。
         all_vars = list(m.getVars())
         all_vals = ce.values(m, all_vars)
+        start_ok = False
+        start = None
+        if warm_values is not None:
+            wv = np.asarray(warm_values, dtype=float).ravel()
+            if wv.size == len(all_vars) and np.all(np.isfinite(wv)):
+                start = [float(v) for v in wv]
+        if start is None and warm_source == "rounded_lp":
+            start = [float(v) for v in all_vals]
+            for i, var in enumerate(all_vars):
+                if var.getType() != COPT.CONTINUOUS:
+                    start[i] = float(round(start[i]))
+        if start is None:
+            start = [float(v) for v in all_vals]
         info = None
         try:
             m.setInfo(COPT.Info.LB, xin, [0.0] * self.layout.dim)
@@ -549,9 +564,11 @@ class StageSubproblem:
             m.setInfo(COPT.Info.Obj, xin,
                       [float(cs[j] - pi[j]) for j in range(self.layout.dim)])
             try:
-                m.setMipStart(all_vars, all_vals)
+                m.setMipStart(all_vars, start)
+                m.loadMipStart()
+                start_ok = True
             except Exception:
-                pass
+                start_ok = False
             # exact 口径必须关掉相对 gap；否则 objective_value 仍可能是 incumbent。
             if value == "exact":
                 lg, ag = 0.0, 0.0
@@ -564,7 +581,16 @@ class StageSubproblem:
                 restore_abs_gap=float(getattr(self.cfg, "abs_gap", 1e-6)),
                 value=str(value), exact_tol=1e-9, return_info=True)
             self._last_mip = True
+            try:
+                self._last_lift_values = tuple(
+                    float(v) for v in ce.values(m, all_vars))
+            except Exception:
+                self._last_lift_values = None
         finally:
+            if info is not None:
+                info["warm_source"] = str(warm_source)
+                info["warm_used"] = bool(warm_values is not None)
+                info["start_ok"] = bool(start_ok)
             self._last_lift_info = info
             m.setInfo(COPT.Info.LB, xin, [float(v) for v in xbar])
             m.setInfo(COPT.Info.UB, xin, [float(v) for v in xbar])
@@ -574,6 +600,28 @@ class StageSubproblem:
         if b is None:
             return None
         return float(b) - float(safety_margin)
+
+    def last_lift_values(self):
+        """上一次 solve_lift 的解向量（与 getVars() 同序）；不可用返回 None。"""
+        return self._last_lift_values
+
+    def solution_values(self):
+        """当前模型求解结果的完整变量向量（getVars 同序）。"""
+        return tuple(float(v) for v in ce.values(
+            self.model, list(self.model.getVars())))
+
+    def rounded_solution_values(self):
+        """当前解，整数变量四舍五入；用于 LP-round 热启动。"""
+        vars_ = list(self.model.getVars())
+        vals = [float(v) for v in ce.values(self.model, vars_)]
+        for i, var in enumerate(vars_):
+            if var.getType() != COPT.CONTINUOUS:
+                vals[i] = float(round(vals[i]))
+        return tuple(vals)
+
+    @property
+    def last_lift_info(self):
+        return self._last_lift_info
 
     @property
     def obj(self) -> float:

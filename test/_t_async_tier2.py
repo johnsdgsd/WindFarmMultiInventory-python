@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import shutil
 import sys
 import time
@@ -69,18 +70,41 @@ def main():
     save_json(d, "problem_data.json", to_json(prob))
 
     log = TrainingLog(d, "sddp_training_log.csv")
+    speed_fields = [
+        "iter", "lb", "lb_strict", "sim", "time", "solves",
+        "fwd_s", "bwd_s", "lb_s", "t_merge", "sync_wait_s",
+        "sync_skipped", "n_cuts", "block_size",
+        "n_scanned", "scan_full", "backlog",
+        "fs_attempt", "fs_used", "fs_lp_extra",
+        "fh_attempt", "fh_used", "fh_fail", "fh_solves",
+        "lift_used", "lift_gain", "lift_fallback",
+    ]
+    speed_f = open(d / "speed_metrics.csv", "w", newline="", encoding="utf-8")
+    speed_w = csv.DictWriter(speed_f, fieldnames=speed_fields,
+                             extrasaction="ignore")
+    speed_w.writeheader()
+
+    def _on_iter(rec):
+        log.row(rec["iter"], rec["sim"], rec["lb"],
+                rec["time"], rec["solves"])
+        speed_w.writerow(rec)
+        speed_f.flush()
+
     eng = AsyncIterationEngine(prob, make_stage_subproblem, scfg,
                                results_dir=d, log=print,
                                n_workers=args.workers, paths_per_task=1)
     t0 = time.time()
-    eng.on_iter = lambda rec: log.row(rec["iter"], rec["sim"], rec["lb"],
-                                      rec["time"], rec["solves"])
+    eng.on_iter = _on_iter
     hist = []
     try:
         hist = eng.train(args.iters, max_seconds=args.seconds,
                          start_iter=1, verbose=True)
     finally:
         log.close()
+        try:
+            speed_f.close()
+        except Exception:
+            pass
         cuts = (eng.cut_pool.all_by_stage()
                 if eng.cut_pool is not None else eng.cuts)
         save_cuts(d, cuts[:eng.T + 1], eng.meta())

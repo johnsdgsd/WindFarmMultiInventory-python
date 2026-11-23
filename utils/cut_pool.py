@@ -38,6 +38,14 @@ class StageCutPool:
     pending: set[int] = field(default_factory=set)
     _active_ids: set[int] = field(default_factory=set)
     _next_uid: int = 0
+    # 活跃割上限（0 = 关闭）。只影响进入 LP 的割子集，不改变割的合法性。
+    active_cap: int = 0
+    cap_policy: str = "nd_oldest"
+    cap_min_keep: int = 1
+    cap_batch: int = 10
+    _since_cap: int = 0
+    n_cap_evicted: int = 0
+    n_cap_events: int = 0
 
     def _uid(self, cut: Cut) -> int:
         uid = getattr(cut, "uid", None)
@@ -126,16 +134,69 @@ class StageCutPool:
                 self._deactivate(c, deactivated)
         dead = {id(c) for c in deactivated}
         activated = [c for c in activated if id(c) not in dead]
+
+        # 5) 活跃割上限：按 batch 节流执行，避免每次插入都排序。
+        self._since_cap += 1
+        if (self.active_cap > 0 and self._since_cap >= max(1, self.cap_batch)
+                and len(self.active) > self.active_cap):
+            self._since_cap = 0
+            capped = self._enforce_cap()
+            deactivated.extend(capped)
+            dead = {id(c) for c in deactivated}
+            activated = [c for c in activated if id(c) not in dead]
         return activated, deactivated
+
+    def _enforce_cap(self) -> list[Cut]:
+        cap = max(int(self.cap_min_keep), int(self.active_cap))
+        excess = len(self.active) - cap
+        if excess <= 0:
+            return []
+        # 平凡割（it=0）不参与淘汰。
+        cand = [c for c in self.active if int(getattr(c, "it", 0)) != 0]
+        if not cand:
+            return []
+        if self.cap_policy == "oldest":
+            cand.sort(key=lambda c: (int(c.it), str(getattr(c, "uid", ""))))
+        elif self.cap_policy == "weakest":
+            n_s = min(len(self.sampled), 50)
+            states = [s.state for s in self.sampled[-n_s:]] if n_s else []
+            def weak(c: Cut) -> tuple[float, int, str]:
+                if not states:
+                    return (0.0, int(c.it), str(getattr(c, "uid", "")))
+                vals = [float(c.value_at(s)) for s in states]
+                return (float(sum(vals)) / len(vals), int(c.it),
+                        str(getattr(c, "uid", "")))
+            cand.sort(key=weak)
+        else:  # nd_oldest
+            cand.sort(key=lambda c: (int(getattr(c, "non_dominated_count", 0)),
+                                     int(c.it), str(getattr(c, "uid", ""))))
+        victims = cand[:min(excess, len(cand))]
+        out: list[Cut] = []
+        for c in victims:
+            self._deactivate(c, out)
+        self.n_cap_evicted += len(out)
+        self.n_cap_events += 1
+        return out
 
 
 class CutPool:
     """按 stage 管理的 SDDP.jl 风格割池。"""
 
-    def __init__(self, T: int, deletion_minimum: int = 1):
+    def __init__(self, T: int, deletion_minimum: int = 1, *,
+                 active_cap: int = 0, cap_policy: str = "nd_oldest",
+                 cap_min_keep: int = 1, cap_batch: int = 10):
         self.T = int(T)
-        self.pools = {t: StageCutPool(t, int(deletion_minimum))
-                      for t in range(1, self.T + 1)}
+        self.pools = {
+            t: StageCutPool(
+                t, int(deletion_minimum),
+                active_cap=int(active_cap), cap_policy=str(cap_policy),
+                cap_min_keep=int(cap_min_keep), cap_batch=int(cap_batch))
+            for t in range(1, self.T + 1)}
+
+    def cap_stats(self) -> tuple[int, int]:
+        ev = sum(p.n_cap_evicted for p in self.pools.values())
+        evs = sum(p.n_cap_events for p in self.pools.values())
+        return ev, evs
 
     def seed(self, t: int, cuts) -> None:
         self.pools[t].seed(cuts)

@@ -74,3 +74,29 @@ def nearest_tail_flow(n, theta, eps: float = TAIL_ROUND_EPS) -> np.ndarray:
     if np.any(out < 0):
         raise ValueError("N 出现负值")
     return out
+
+def round_repair_n(n, N, digits: int, repair_tol: float) -> np.ndarray:
+    """把 n 块 round 到 digits 位小数，并只修正不超过 repair_tol 的 Σn 超额。"""
+    nr = np.round(np.asarray(n, dtype=float), int(digits)).copy()
+    N = np.asarray(N, dtype=float)
+    excess = nr.sum(axis=1) - N
+    bad = excess > float(repair_tol) + 1e-12
+    if np.any(bad):
+        r = int(np.argmax(excess))
+        raise ValueError(
+            f"仓库 {r + 1} 期末 Σn={nr[r].sum():.12f} 超机队 "
+            f"{excess[r]:.3e} > state_repair_tol={repair_tol:g}")
+    for r in range(nr.shape[0]):
+        rem = float(excess[r])
+        if rem <= 1e-12:
+            continue
+        for j in np.argsort(-nr[r]):
+            if rem <= 1e-12:
+                break
+            take = min(float(nr[r, j]), rem)
+            nr[r, j] -= take
+            rem -= take
+        if rem > 1e-9:
+            raise ValueError(
+                f"仓库 {r + 1} 的 Σn 超额 {excess[r]:.3e} 无法从非负分量中扣除")
+    return nr

@@ -1,0 +1,89 @@
+# 冒烟/自检用的求解参数。格式与 config/solver.toml 完全相同。
+
+[training]
+iterations = 5
+forward_paths_per_process = 1     # 1 进程 × 1 = 1 条前向路径
+n_backward_samples = 0            # 0 = 全枚举（池只有 30 条，够快）
+checkpoint_interval = 600.0
+max_train_seconds = 0
+cut_selection = "julia"
+cut_select_eps = 1e-6
+cut_select_keep_rounds = 0
+seed = 2026
+
+[backward_scan]
+mode = "block_backlog"
+block_size = 3
+anchor_root_stages = 1
+anchor_tail_stages = 1
+points_per_stage = 2
+backlog_cap = 4
+full_every = 0
+offset_mode = "worker_iter"
+
+[cut_cap]
+enabled = true
+per_stage = 5
+policy = "nd_oldest"
+min_keep = 1
+batch = 2
+
+[forward_start]
+mode = "lp_round"
+min_iter = 0
+prob = 1.0
+
+[forward_heuristic]
+enabled = true
+mode = "qperturb"
+prob = 0.5
+q_prob = 0.5
+q_step = 1.0
+resolve_prob = 1.0
+
+[integer]
+enabled = true
+scope = "tier2_full"
+rounding = "cumulative_tail_nearest"
+
+[cut_lift]
+enabled = true
+scope = "tail"
+last_k = 2
+mode = "always"
+schedule = "lp_then_lift"
+lp_warmup_iters = 2
+value = "best_bnd"
+time_limit = 0.5
+rel_gap = 1e-9
+abs_gap = 0.0
+safety_margin = 1e-6
+lb_gain_threshold = 20.0
+min_round = 0
+warm_start = "prev"
+warm_cache = true
+scene_count = 2
+point_prob = 1.0
+every = 1
+
+[parallel]
+n_processes = 1                   # 单进程，便于定位问题
+threads_per_process = 1
+
+[simulation]
+n_simulations = 50
+chunk_size = 25
+
+[numerics]
+feas_tol = 1e-6
+dual_tol = 1e-6
+int_tol = 1e-6
+presolve = -1
+mip_rel_gap = 0.001       # 前向 MIP 相对 gap 容忍（见 config/solver.toml 说明）
+mip_time_limit = 20.0     # 单次 MIP 时限（秒）
+lb_rel_gap = 1e-9
+lb_time_limit = 60.0
+
+[output]
+tag = "smoke_speed_all"
+results_root = "results"

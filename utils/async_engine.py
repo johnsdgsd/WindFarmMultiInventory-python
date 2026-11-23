@@ -24,10 +24,10 @@ from .cut import Cut, pack, trivial_cut
 from .cut_pool import CutPool
 
 
-def _solve_forward(sub, cfg):
+def _solve_forward(sub, cfg, start=None):
     """前向求解器由问题配置决定：Tier2 用 MIP，连续模型用 LP。"""
     if bool(getattr(cfg, "integer_enabled", False)):
-        sub.solve_mip()
+        sub.solve_mip(start=start)
     else:
         sub.solve_lp()
 
@@ -38,6 +38,37 @@ def _scene_indices(cfg, round_id: int, n_scenes: int):
         return list(range(n_scenes))
     rng = np.random.default_rng(int(cfg.seed) + int(round_id) * 100003)
     return sorted(rng.choice(n_scenes, size=k, replace=False).tolist())
+
+
+def backward_scan_stages(T: int, round_id: int, wid: int, cfg):
+    """返回 (本轮要扫描的阶段列表, 是否全扫)。
+
+    full：全部阶段；block/block_backlog：按 (round_id, wid) 轮转取一段，
+    再并入 root/tail 锚点；full_every 周期性强制全扫。
+    """
+    bs = getattr(cfg, "backward_scan", None) or cfg
+    mode = str(getattr(bs, "mode", "full"))
+    if mode == "full":
+        return list(range(T, 0, -1)), True
+    W = max(1, int(getattr(bs, "block_size", 0) or 0))
+    n_blk = (T + W - 1) // W
+    off = int(round_id) - 1
+    if str(getattr(bs, "offset_mode", "worker_iter")) == "worker_iter":
+        off += int(wid)
+    off %= n_blk
+    lo = off * W + 1
+    hi = min(T, lo + W - 1)
+    stages = set(range(lo, hi + 1))
+    root = int(getattr(bs, "anchor_root_stages", 0) or 0)
+    if root:
+        stages.update(range(1, min(T, root) + 1))
+    tail = int(getattr(bs, "anchor_tail_stages", 0) or 0)
+    if tail:
+        stages.update(range(max(1, T - tail + 1), T + 1))
+    full_every = int(getattr(bs, "full_every", 0) or 0)
+    if full_every > 0 and int(round_id) % full_every == 0:
+        return list(range(T, 0, -1)), True
+    return sorted(stages, reverse=True), False
 
 
 def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
@@ -60,9 +91,44 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
     lift_rel = float(getattr(lcfg, "rel_gap", 0.0))
     lift_abs = float(getattr(lcfg, "abs_gap", 0.0))
     lift_margin = float(getattr(lcfg, "safety_margin", 1e-6))
+    lift_warm = str(getattr(lcfg, "warm_start", "lp"))
+    lift_warm_cache = bool(getattr(lcfg, "warm_cache", False))
+    lift_cache_max = int(getattr(lcfg, "warm_cache_max", 512))
+    lift_scene_count = int(getattr(lcfg, "scene_count", 0) or 0)
+    lift_point_prob = float(getattr(lcfg, "point_prob", 1.0))
+    if lift_point_prob < 1.0:
+        lift_point_prob = max(0.0, lift_point_prob)
+    fhcfg = getattr(cfg, "forward_heuristic", None)
+    fh_on = bool(getattr(fhcfg, "enabled", False))
+    fh_mode = str(getattr(fhcfg, "mode", "qperturb"))
+    fh_prob = float(getattr(fhcfg, "prob", 0.0))
+    fh_stats = {"attempt": 0, "used": 0, "fail": 0, "solves": 0}
+    fh_rng = np.random.default_rng(int(cfg.seed) + wid * 7919)
+    fcfg = getattr(cfg, "forward_start", None)
+    fwd_mode = str(getattr(fcfg, "mode", "none"))
+    fwd_min_iter = int(getattr(fcfg, "min_iter", 0) or 0)
+    fwd_prob = float(getattr(fcfg, "prob", 1.0))
+    fwd_prev = {}
+    fwd_stats = {"attempt": 0, "used": 0, "lp_extra": 0}
+    lift_cache = {}
+    lift_cache_order = []
+    lift_stats_warm = {"attempt": 0, "used": 0, "ok": 0,
+                       "prev_stage": 0, "chain": 0}
+
+    def _cache_lift(key, vals):
+        if not lift_warm_cache or vals is None:
+            return
+        if key not in lift_cache:
+            lift_cache_order.append(key)
+        lift_cache[key] = vals
+        while len(lift_cache_order) > max(1, lift_cache_max):
+            old = lift_cache_order.pop(0)
+            lift_cache.pop(old, None)
     # 一个模型对应一个「未来割阶段」s：求解第 t=s−1 期时使用 cuts[s]。
     # s=1 由虚拟阶段 0 使用；s=2..T+1 是普通真实阶段模型（base 同 t=1）。
     cut_models = {}
+    # 部分后向扫描：未扫描阶段的最新试探点，留给以后轮次。
+    backlog = [[] for _ in range(T + 1)]
 
     def cut_model(s: int):
         nonlocal cut_models
@@ -154,6 +220,13 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
         cmd = task_q.get()
         if cmd is None:
             break
+        # 每任务快照：结果里只发增量，主进程直接累加，避免累计值被重复求和。
+        sync_calls_0 = sync_calls
+        sync_skipped_0 = sync_skipped
+        sync_wait_0 = sync_wait_s
+        lift_warm_0 = dict(lift_stats_warm)
+        fwd_stats_0 = dict(fwd_stats)
+        fh_stats_0 = dict(fh_stats)
         block_size = default_block_size
         task_version = None
         if cmd[0] == "iter":
@@ -197,6 +270,7 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
             n_solves = 0
 
             # forward：同一切割快照下顺序走 K 条路径
+            t_fwd0 = time.perf_counter()
             for k, scene_path in enumerate(scene_paths):
                 x = x0.copy()
                 for t in range(0, T + 1):
@@ -208,18 +282,84 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                         sub.set_state(x)
                     else:
                         trial[t][k] = x.copy()
-                        sub.set_point(x, prob.pool[int(scene_path[t - 1])])
-                    _solve_forward(sub, cfg)
+                        scene = prob.pool[int(scene_path[t - 1])]
+                        sub.set_point(x, scene)
+                        if (fh_on and fh_rng.random() < fh_prob
+                                and fh_mode in ("qperturb", "sa")):
+                            fh_stats["attempt"] += 1
+                            if fh_mode == "qperturb":
+                                try:
+                                    qr = sub.qperturb_step(
+                                        x, scene, rng=fh_rng)
+                                except Exception:
+                                    fh_stats["fail"] += 1
+                                else:
+                                    n_solves += int(qr.n_solves)
+                                    fh_stats["solves"] += int(qr.n_solves)
+                                    if qr.failed:
+                                        fh_stats["fail"] += 1
+                                    elif qr.perturbed:
+                                        fh_stats["used"] += 1
+                                    x = qr.x_out
+                                    totals[k] += float(qr.stage_cost)
+                                    continue
+                            else:
+                                h = sub.heuristic_step(
+                                    x, scene, stage_t=t, rng=fh_rng)
+                                if h is None:
+                                    fh_stats["fail"] += 1
+                                else:
+                                    fh_stats["used"] += 1
+                                    x = h.x_out
+                                    totals[k] += float(h.stage_cost)
+                                    continue
+                    start = None
+                    if fwd_mode != "none" and int(round_id) >= fwd_min_iter:
+                        pt = ((wid * 7919 + int(round_id) * 104729
+                               + t * 31 + k) % 1000) / 1000.0
+                        if fwd_prob >= 1.0 or pt < fwd_prob:
+                            fwd_stats["attempt"] += 1
+                            if fwd_mode == "lp_round":
+                                sub.solve_lp()
+                                n_solves += 1
+                                fwd_stats["lp_extra"] += 1
+                                start = sub.rounded_solution_values()
+                            else:  # prev / sa / sa_prev / zero 暂退化为 prev
+                                start = fwd_prev.get(t)
+                            if start is not None:
+                                fwd_stats["used"] += 1
+                    _solve_forward(sub, cfg, start=start)
                     n_solves += 1
+                    if fwd_mode != "none":
+                        fwd_prev[t] = sub.solution_values()
                     x = sub.out_state_vector()
                     if t >= 1:
                         totals[k] += float(sub.stage_cost())
 
-            # backward：每个阶段对 K 个试探状态各枚举场景，生成 K 条割
+            fwd_s = time.perf_counter() - t_fwd0
+            # backward：每个阶段对试探状态各枚举场景，生成割
+            t_bwd0 = time.perf_counter()
             new_cuts = [[] for _ in range(T + 2)]
             lift_stats = {"n_cuts": 0, "n_mip": 0, "n_fb": 0, "gain_sum": 0.0}
             inds = _scene_indices(cfg, round_id, len(prob.pool))
-            for t in range(T, 0, -1):
+            scan_stages, scan_full = backward_scan_stages(
+                T, round_id, wid, cfg)
+            scan_set = set(scan_stages)
+            bs_cfg = getattr(cfg, "backward_scan", None)
+            bs_mode = str(getattr(bs_cfg, "mode", "full"))
+            bs_pps = int(getattr(bs_cfg, "points_per_stage", 0) or 0)
+            bs_cap = int(getattr(bs_cfg, "backlog_cap", 0) or 0)
+            if bs_mode == "block_backlog" and not scan_full:
+                for tt in range(1, T + 1):
+                    if tt in scan_set:
+                        continue
+                    for kk in range(K):
+                        if trial[tt][kk] is not None:
+                            backlog[tt].append(
+                                np.asarray(trial[tt][kk], dtype=float).copy())
+                    if bs_cap > 0 and len(backlog[tt]) > bs_cap:
+                        backlog[tt] = backlog[tt][-bs_cap:]
+            for t in scan_stages:
                 sub = cut_model(t + 1)
                 stage_lift = bool(lift_this and (
                     lift_scope == "all"
@@ -227,12 +367,30 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                     or (lift_scope == "tail" and t > T - lift_last_k)
                     or (lift_scope == "selected" and t in lift_stages)))
                 stage_cuts = []
-                for k in range(K):
-                    xb = np.asarray(trial[t][k], dtype=float)
+                if scan_full:
+                    points = [trial[t][k] for k in range(K)]
+                else:
+                    points = [None] * max(0, len(backlog[t]))
+                    if backlog[t]:
+                        points = list(backlog[t])
+                        backlog[t] = []
+                    points.extend(trial[t][k] for k in range(K))
+                    points = [p for p in points if p is not None]
+                    if bs_pps > 0:
+                        points = points[-bs_pps:]
+                for k, pt in enumerate(points):
+                    xb = np.asarray(pt, dtype=float)
                     sub.set_state(xb)
                     grads = np.empty((len(inds), prob.state_dim))
                     objs = np.empty(len(inds))
                     lift_vals = np.empty(len(inds)) if stage_lift else None
+                    # 点/场景级别的 lift 开关（成本控制）。
+                    pt = ((wid * 7919 + int(round_id) * 104729
+                           + t * 31 + k) % 1000) / 1000.0
+                    point_on = bool(stage_lift and (
+                        lift_point_prob >= 1.0 or pt < lift_point_prob))
+                    lift_n = (len(inds) if lift_scene_count <= 0
+                              else min(lift_scene_count, len(inds)))
                     for j, si in enumerate(inds):
                         sub.set_scene(prob.pool[si])
                         sub.solve_lp()
@@ -241,29 +399,67 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                         grads[j] = beta_j
                         lp_obj = float(sub.obj)
                         objs[j] = lp_obj
-                        if stage_lift:
+                        do_lift = bool(stage_lift and point_on and j < lift_n)
+                        if do_lift:
+                            warm_vals = None
+                            warm_src = lift_warm
+                            if lift_warm == "prev":
+                                warm_vals = lift_cache.get((t, si))
+                            elif lift_warm == "prev_stage":
+                                warm_vals = lift_cache.get((t + 1, si))
+                            elif lift_warm == "chain":
+                                warm_vals = (lift_cache.get((t, inds[j - 1]))
+                                             if j > 0 else None)
+                                lift_stats_warm["chain"] += 1
+                            elif lift_warm == "auto":
+                                warm_vals = (lift_cache.get((t, si))
+                                             or lift_cache.get((t + 1, si)))
+                            elif lift_warm == "rounded_lp":
+                                warm_vals = None
+                                warm_src = "rounded_lp"
+                            elif lift_warm == "fixed_mip":
+                                sub.solve_mip()
+                                n_solves += 1
+                                warm_vals = sub.solution_values()
+                                warm_src = "fixed_mip"
+                            lift_stats_warm["attempt"] += 1
+                            if warm_vals is not None:
+                                lift_stats_warm["used"] += 1
                             nu = sub.solve_lift(
                                 beta_j, time_limit=lift_time,
                                 rel_gap=lift_rel, abs_gap=lift_abs,
-                                safety_margin=lift_margin, value=lift_value)
+                                safety_margin=lift_margin, value=lift_value,
+                                warm_values=warm_vals, warm_source=warm_src)
+                            linfo = sub.last_lift_info
+                            if linfo is not None and linfo.get("start_ok"):
+                                lift_stats_warm["ok"] += 1
                             if nu is None:
                                 nu = lp_obj - float(beta_j @ xb)
                                 lift_stats["n_fb"] += 1
+                            else:
+                                _cache_lift((t, si), sub.last_lift_values())
                             lift_vals[j] = nu
+                        elif stage_lift:
+                            lift_vals[j] = lp_obj - float(beta_j @ xb)
                     beta = grads.mean(axis=0)
                     obj_lp = float(objs.mean())
+                    lift_used = False
                     if stage_lift:
                         # 与同步 worker 相同：提升值可能与 LP 割互有强弱，取 max。
                         obj_lift = float(np.mean(lift_vals + grads @ xb))
                         obj = max(obj_lift, obj_lp)
+                        lift_used = bool(obj_lift > obj_lp + 1e-12)
                         lift_stats["n_cuts"] += 1
-                        lift_stats["n_mip"] += len(inds)
+                        lift_stats["n_mip"] += int(
+                            max(0, min(lift_n, len(inds)))
+                            if point_on else 0)
                         lift_stats["gain_sum"] += obj - obj_lp
                     else:
                         obj = obj_lp
                     c = Cut(float(obj) - float(beta @ xb), beta, xb, t, obj,
                             int(round_id))
                     c.uid = ("w", wid, int(round_id), t, k)
+                    c.lifted = lift_used
                     stage_cuts.append(c)
                 # 割阶段 t 的模型 v=t 只服务第 t−1 期；当前后向正在用 t+1。
                 for c in stage_cuts:
@@ -273,10 +469,22 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                         and (T - t + 1) % block_size == 0):
                     sync_block(round_id, new_cuts, force=True)
                     new_cuts = [[] for _ in range(T + 2)]
+            bwd_s = time.perf_counter() - t_bwd0
+            for kk, vv in lift_stats_warm.items():
+                lift_stats[f"warm_{kk}"] = int(vv - lift_warm_0.get(kk, 0))
             result_q.put(("ok", wid, int(round_id), float(totals.mean()),
                           n_solves, new_cuts, lift_stats,
-                          {"calls": sync_calls, "skipped": sync_skipped,
-                           "wait_s": sync_wait_s}))
+                          {"calls": sync_calls - sync_calls_0,
+                           "skipped": sync_skipped - sync_skipped_0,
+                           "wait_s": sync_wait_s - sync_wait_0},
+                          {"fwd_s": fwd_s, "bwd_s": bwd_s,
+                           "n_scanned": len(scan_stages),
+                           "scan_full": bool(scan_full),
+                           "backlog": sum(len(b) for b in backlog),
+                           **{f"fs_{kk}": int(vv - fwd_stats_0.get(kk, 0))
+                              for kk, vv in fwd_stats.items()},
+                           **{f"fh_{kk}": int(vv - fh_stats_0.get(kk, 0))
+                              for kk, vv in fh_stats.items()}}))
         except Exception:
             result_q.put(("err", wid, int(round_id), traceback.format_exc()))
 
@@ -314,8 +522,20 @@ class AsyncIterationEngine:
             self.cuts[t].append(c)
         self.cut_pool = None
         self.cut_deletion_minimum = int(getattr(cfg, "cut_deletion_minimum", 1))
+        self.cut_cap_cfg = getattr(cfg, "cut_cap", None)
+        self.backward_scan_cfg = getattr(cfg, "backward_scan", None)
+        self.forward_start_cfg = getattr(cfg, "forward_start", None)
+        self.forward_heuristic_cfg = getattr(cfg, "forward_heuristic", None)
+        self.n_cap_evicted = 0
         if self.cut_selection == "julia":
-            self.cut_pool = CutPool(self.T + 1, self.cut_deletion_minimum)
+            cap = self.cut_cap_cfg
+            self.cut_pool = CutPool(
+                self.T + 1, self.cut_deletion_minimum,
+                active_cap=int(getattr(cap, "per_stage", 0) or 0)
+                if getattr(cap, "enabled", False) else 0,
+                cap_policy=str(getattr(cap, "policy", "nd_oldest")),
+                cap_min_keep=int(getattr(cap, "min_keep", 1)),
+                cap_batch=int(getattr(cap, "batch", 10)))
             for t in range(1, self.T + 1):
                 self.cut_pool.seed(t, self.cuts[t])
                 self.cuts[t] = self.cut_pool.active(t)
@@ -334,6 +554,9 @@ class AsyncIterationEngine:
         self.n_lift_cuts = 0
         self.n_lift_mip = 0
         self.n_lift_fallback = 0
+        self.n_lift_warm_attempt = 0
+        self.n_lift_warm_used = 0
+        self.n_lift_warm_ok = 0
         self.n_block_syncs = 0
         self._stage_block_static = int(getattr(
             cfg, "stage_block_size", 0) or 0)
@@ -354,6 +577,10 @@ class AsyncIterationEngine:
         self.n_iterations = 0
         self.last_iter = 0
         self.lb_best = 0.0
+        self.lb_strict_best = 0.0
+        self.lb_strict_last = None
+        self._lb_strict_sub = None
+        self._lb_strict_key = None
         self.on_iter = None
         # LML1 的全局历史；只在主进程维护。
         self.cut_select_eps = float(getattr(cfg, "cut_select_eps", 1e-6))
@@ -409,16 +636,40 @@ class AsyncIterationEngine:
     def _lift_now(self, k: int) -> bool:
         """本轮是否做增强割。
 
-        always 直接开；stagnation 用“最近一个已完成 iteration 的 LB 增量”判断。
+        always 直接开；stagnation 用“最近一个已完成 iteration 的 LB 增量”判断；
+        lp_then_lift 先纯 LP 一段时间/轮数，之后固定开；cycle 交替。
         异步环境下没有唯一的“上一轮”，这是刻意采用的全局近似口径。
         """
         if not self.cut_lift_enabled:
             return False
-        if self._cl_mode == "always":
+        every = max(1, int(getattr(self.cut_lift_cfg, "every", 1) or 1))
+        if int(k) % every != 0:
+            return False
+        sched = str(getattr(self.cut_lift_cfg, "schedule",
+                            self._cl_mode) or self._cl_mode)
+        if sched == "always":
             return True
-        return (self._prev_lb_delta is not None
-                and int(k) >= self._cl_min_round
-                and self._prev_lb_delta < self._cl_threshold)
+        if sched == "stagnation":
+            return (self._prev_lb_delta is not None
+                    and int(k) >= self._cl_min_round
+                    and self._prev_lb_delta < self._cl_threshold)
+        elapsed = 0.0 if self._t0 is None else time.time() - self._t0
+        if sched == "lp_then_lift":
+            warm_s = float(getattr(self.cut_lift_cfg, "lp_warmup_s", 0.0))
+            warm_it = int(getattr(self.cut_lift_cfg,
+                                  "lp_warmup_iters", 0) or 0)
+            if warm_s > 0 and elapsed < warm_s:
+                return False
+            if warm_it > 0 and int(k) <= warm_it:
+                return False
+            return True
+        if sched == "cycle":
+            lp_s = max(1e-9, float(getattr(self.cut_lift_cfg,
+                                            "cycle_lp_s", 1.0)))
+            lift_s = max(1e-9, float(getattr(self.cut_lift_cfg,
+                                             "cycle_lift_s", 1.0)))
+            return (elapsed % (lp_s + lift_s)) >= lp_s
+        return False
 
     def _plain_delta(self, wid: int):
         """worker 尚未持有的割，以及主进程已经删掉的割。"""
@@ -613,6 +864,28 @@ class AsyncIterationEngine:
         self.n_solves += 1
         lb = float(self._lb_sub.obj)
         self.lb_best = max(self.lb_best, lb)
+
+        # strict LB：只用非 lifted 割。lifted 割在分数状态可能高估，
+        # 这个值才是可写进论文的严格下界。无 lifted 割时直接复用 lb。
+        stage1 = self.cuts[1]
+        n_lifted = sum(1 for c in stage1 if getattr(c, "lifted", False))
+        if n_lifted:
+            strict_cuts = [c for c in stage1
+                           if not getattr(c, "lifted", False)]
+            if self._lb_strict_sub is None:
+                self._lb_strict_sub = self.make_sub(0, self.prob, self.cfg)
+            skey = (int(self.n_iterations), "lb_strict")
+            self._lb_strict_sub.assemble(
+                pack(strict_cuts, self.state_dim), key=skey)
+            self._lb_strict_sub.set_state(self.initial_state)
+            self._lb_strict_sub.solve_lp()
+            self.n_solves += 1
+            lb_s = float(self._lb_strict_sub.obj)
+            self.lb_strict_last = lb_s
+            self.lb_strict_best = max(self.lb_strict_best, lb_s)
+        else:
+            self.lb_strict_last = lb
+            self.lb_strict_best = max(self.lb_strict_best, lb)
         return lb
 
     def lower_bound(self) -> float:
@@ -623,6 +896,11 @@ class AsyncIterationEngine:
         n_all = (sum(len(p.all_cuts) for p in self.cut_pool.pools.values())
                  if self.cut_pool is not None else
                  sum(len(c) for c in self.cuts[1:self.T + 1]))
+        n_lifted = sum(1 for c in self.cuts[1:self.T + 1]
+                       for cut in c if getattr(cut, "lifted", False))
+        cap_ev, cap_evs = (self.cut_pool.cap_stats()
+                           if self.cut_pool is not None else (0, 0))
+        self.n_cap_evicted = cap_ev
         return {"T": self.T, "state_dim": self.state_dim,
                 "seed": int(self.cfg.seed), "model": "markov_grade",
                 "G": getattr(self.prob, "G", None),
@@ -634,8 +912,22 @@ class AsyncIterationEngine:
                 "n_all_cuts": n_all,
                 "n_solves": self.n_solves,
                 "lb_best": self.lb_best,
+                "lb_strict_best": self.lb_strict_best,
+                "lb_strict_last": self.lb_strict_last,
+                "n_lifted_cuts": int(n_lifted),
                 "mode": "async_iteration",
                 "cut_selection": self.cut_selection,
+                "backward_scan": self.backward_scan_cfg.describe()
+                if self.backward_scan_cfg is not None else "full",
+                "cut_cap": {"per_stage": int(getattr(
+                    self.cut_cap_cfg, "per_stage", 0) or 0),
+                    "enabled": bool(getattr(self.cut_cap_cfg, "enabled", False)),
+                    "policy": str(getattr(self.cut_cap_cfg, "policy", "nd_oldest")),
+                    "n_evicted": int(cap_ev), "n_events": int(cap_evs)},
+                "forward_start": self.forward_start_cfg.describe()
+                if self.forward_start_cfg is not None else "off",
+                "forward_heuristic": self.forward_heuristic_cfg.describe()
+                if self.forward_heuristic_cfg is not None else "off",
                 "stage_block_size": int(getattr(
                     self.cfg, "stage_block_size", 0) or 0),
                 "stage_block_adaptive": self._stage_block_adaptive,
@@ -673,6 +965,13 @@ class AsyncIterationEngine:
                     "n_lift_cuts": self.n_lift_cuts,
                     "n_lift_mip": self.n_lift_mip,
                     "n_fallback": self.n_lift_fallback,
+                    "warm_start": str(getattr(self.cut_lift_cfg,
+                                             "warm_start", "lp")),
+                    "schedule": str(getattr(self.cut_lift_cfg,
+                                            "schedule", "always")),
+                    "n_warm_attempt": self.n_lift_warm_attempt,
+                    "n_warm_used": self.n_lift_warm_used,
+                    "n_warm_ok": self.n_lift_warm_ok,
                     "lift_rounds": list(self._lift_rounds),
                     "lift_gains": list(self._lift_gains),
                 }}
@@ -722,7 +1021,10 @@ class AsyncIterationEngine:
                 else:
                     total, n_solves, new_cuts = rest[:3]
                     lift_stats, sync_stats = {}, {}
+                perf_stats = rest[5] if len(rest) >= 6 else {}
+                t_merge0 = time.perf_counter()
                 self._merge(wid, new_cuts)
+                t_merge = time.perf_counter() - t_merge0
                 self.n_sync_wait_s += float(sync_stats.get("wait_s", 0.0))
                 self.n_sync_skipped += int(sync_stats.get("skipped", 0))
                 self.n_solves += int(n_solves)
@@ -730,25 +1032,47 @@ class AsyncIterationEngine:
                 self.last_iter = max(self.last_iter, int(k))
                 lift_used = int(lift_stats.get("n_cuts", 0)) > 0
                 lift_gain = float(lift_stats.get("gain_sum", 0.0))
+                self.n_lift_warm_attempt += int(
+                    lift_stats.get("warm_attempt", 0))
+                self.n_lift_warm_used += int(lift_stats.get("warm_used", 0))
+                self.n_lift_warm_ok += int(lift_stats.get("warm_ok", 0))
                 if lift_used:
                     self.n_lift_cuts += int(lift_stats.get("n_cuts", 0))
                     self.n_lift_mip += int(lift_stats.get("n_mip", 0))
                     self.n_lift_fallback += int(lift_stats.get("n_fb", 0))
                     self._lift_rounds.append(int(k))
                     self._lift_gains.append(lift_gain)
+                t_lb0 = time.perf_counter()
                 lb = self._lower_bound()
+                t_lb = time.perf_counter() - t_lb0
                 self._prev_lb_delta = (None if self._last_lb is None
                                        else lb - self._last_lb)
                 self._last_lb = lb
                 elapsed = time.time() - t0
                 blk = self._iter_block.pop(int(k), self._block_size_now())
                 self._block_hist[str(blk)] = self._block_hist.get(str(blk), 0) + 1
-                rec = {"iter": int(k), "lb": lb, "sim": float(total),
+                rec = {"iter": int(k), "lb": lb,
+                       "lb_strict": self.lb_strict_last,
+                       "sim": float(total),
                        "time": elapsed, "solves": self.n_solves,
                        "n_cuts": sum(len(c) for c in self.cuts[1:self.T + 1]),
                        "n_workers": self.n_workers,
                        "paths_per_task": self.paths_per_task,
                        "block_size": int(blk),
+                       "fwd_s": float(perf_stats.get("fwd_s", 0.0)),
+                       "bwd_s": float(perf_stats.get("bwd_s", 0.0)),
+                       "lb_s": float(t_lb),
+                       "n_scanned": int(perf_stats.get("n_scanned", self.T)),
+                       "scan_full": bool(perf_stats.get("scan_full", True)),
+                       "backlog": int(perf_stats.get("backlog", 0)),
+                       "fs_attempt": int(perf_stats.get("fs_attempt", 0)),
+                       "fs_used": int(perf_stats.get("fs_used", 0)),
+                       "fs_lp_extra": int(perf_stats.get("fs_lp_extra", 0)),
+                       "fh_attempt": int(perf_stats.get("fh_attempt", 0)),
+                       "fh_used": int(perf_stats.get("fh_used", 0)),
+                       "fh_fail": int(perf_stats.get("fh_fail", 0)),
+                       "fh_solves": int(perf_stats.get("fh_solves", 0)),
+                       "t_merge": float(t_merge),
                        "sync_wait_s": float(sync_stats.get("wait_s", 0.0)),
                        "sync_skipped": int(sync_stats.get("skipped", 0)),
                        "lift_used": bool(lift_used),

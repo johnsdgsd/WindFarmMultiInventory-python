@@ -46,6 +46,8 @@ class Cut:
     stage: int
     obj: float
     it: int
+    # 是否由 released-state Lagrangian lift 生成；用于 strict LB 过滤。
+    lifted: bool = False
 
     def __post_init__(self) -> None:
         self.alpha = float(self.alpha)
@@ -69,12 +71,14 @@ class Cut:
     def to_dict(self) -> dict:
         return {"alpha": self.alpha, "beta": self.beta.tolist(),
                 "state": self.state.tolist(), "stage": self.stage,
-                "obj": self.obj, "it": self.it}
+                "obj": self.obj, "it": self.it,
+                "lifted": bool(self.lifted)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Cut":
         return cls(alpha=d["alpha"], beta=d["beta"], state=d["state"],
-                   stage=d["stage"], obj=d["obj"], it=d["it"])
+                   stage=d["stage"], obj=d["obj"], it=d["it"],
+                   lifted=bool(d.get("lifted", False)))
 
 
 def trivial_cut(stage: int, state, dim: int) -> Cut:

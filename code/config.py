@@ -306,6 +306,18 @@ class CutLiftConfig:
     safety_margin: float = 1e-6
     lb_gain_threshold: float = 20.0
     min_round: int = 50
+    # 提升 MIP 的热启动与成本控制（默认复现旧行为）
+    warm_start: str = "lp"
+    warm_cache: bool = False
+    warm_cache_max: int = 512
+    schedule: str = ""            # 空 = 沿用 mode；可设 lp_then_lift/cycle
+    lp_warmup_s: float = 0.0
+    lp_warmup_iters: int = 0
+    cycle_lp_s: float = 0.0
+    cycle_lift_s: float = 0.0
+    scene_count: int = 0          # 0 = 全部场景
+    point_prob: float = 1.0
+    every: int = 1
 
     def __post_init__(self) -> None:
         if self.scope not in ("all", "last", "tail", "selected"):
@@ -347,6 +359,39 @@ class CutLiftConfig:
             raise ValueError("[cut_lift] lb_gain_threshold 不得为负")
         if int(self.min_round) < 0:
             raise ValueError("[cut_lift] min_round 不得为负")
+        if self.warm_start not in ("lp", "prev", "rounded_lp", "prev_stage",
+                                   "fixed_mip", "chain", "auto"):
+            raise ValueError(
+                f"[cut_lift] warm_start 只能是 lp/prev/rounded_lp/prev_stage/"
+                f"fixed_mip/chain/auto，实际 {self.warm_start!r}")
+        if self.warm_start in ("prev", "prev_stage", "auto") and not self.warm_cache:
+            raise ValueError(
+                "[cut_lift] warm_start=prev/prev_stage/auto 需要 warm_cache=true")
+        if int(self.warm_cache_max) < 1:
+            raise ValueError("[cut_lift] warm_cache_max 必须 ≥ 1")
+        sched = self.schedule or self.mode
+        if sched not in ("always", "stagnation", "lp_then_lift", "cycle"):
+            raise ValueError(
+                f"[cut_lift] schedule 只能是 always/stagnation/lp_then_lift/cycle，"
+                f"实际 {sched!r}")
+        self.schedule = sched
+        if sched == "lp_then_lift":
+            if float(self.lp_warmup_s) < 0 or int(self.lp_warmup_iters) < 0:
+                raise ValueError("[cut_lift] lp_warmup_s/iters 不得为负")
+            if float(self.lp_warmup_s) == 0 and int(self.lp_warmup_iters) == 0:
+                raise ValueError(
+                    "[cut_lift] schedule=lp_then_lift 需要 lp_warmup_s>0"
+                    " 或 lp_warmup_iters>0")
+        if sched == "cycle":
+            if float(self.cycle_lp_s) <= 0 or float(self.cycle_lift_s) <= 0:
+                raise ValueError(
+                    "[cut_lift] schedule=cycle 需要 cycle_lp_s>0 且 cycle_lift_s>0")
+        if int(self.scene_count) < 0:
+            raise ValueError("[cut_lift] scene_count 不得为负")
+        if not (0.0 <= float(self.point_prob) <= 1.0):
+            raise ValueError("[cut_lift] point_prob 必须在 [0,1]")
+        if int(self.every) < 1:
+            raise ValueError("[cut_lift] every 必须 ≥ 1")
 
     def describe(self) -> str:
         if not self.enabled:
@@ -356,10 +401,197 @@ class CutLiftConfig:
             scope = f"tail(last_k={self.last_k})"
         elif scope == "selected":
             scope = f"selected({list(self.lift_stages)})"
+        extra = ""
+        if self.warm_start != "lp":
+            extra += f"  warm={self.warm_start}"
+        if self.schedule != self.mode:
+            extra += f"  schedule={self.schedule}"
+        if self.scene_count:
+            extra += f"  scenes={self.scene_count}"
+        if self.every != 1:
+            extra += f"  every={self.every}"
+        if self.point_prob < 1.0:
+            extra += f"  point_prob={self.point_prob:g}"
         return (f"on  scope={scope}  mode={self.mode}  value={self.value}  "
                 f"time_limit={self.time_limit:g}s  rel_gap={self.rel_gap:g}"
                 + (f"  threshold={self.lb_gain_threshold:g}  min_round={self.min_round}"
-                   if self.mode == "stagnation" else ""))
+                   if self.mode == "stagnation" else "")
+                + extra)
+
+
+@dataclass
+class BackwardScanConfig:
+    """后向阶段扫描范围；默认 full = 现有全阶段后向。
+
+    block/block_backlog 每轮只更新一段阶段，未扫描阶段的试探点可进入
+    backlog，留给后续轮次。割本身仍逐点合法，只是更新频率不同。
+    """
+
+    mode: str = "full"
+    block_size: int = 0
+    anchor_root_stages: int = 0
+    anchor_tail_stages: int = 0
+    points_per_stage: int = 0
+    backlog_cap: int = 4
+    full_every: int = 0
+    offset_mode: str = "worker_iter"
+    sync_at_window_end: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("full", "block", "block_backlog"):
+            raise ValueError(
+                f"[backward_scan] mode 只能是 full/block/block_backlog，"
+                f"实际 {self.mode!r}")
+        if self.mode != "full" and int(self.block_size) < 1:
+            raise ValueError(
+                "[backward_scan] mode=block/block_backlog 需要 block_size ≥ 1")
+        if int(self.block_size) < 0:
+            raise ValueError("[backward_scan] block_size 不得为负")
+        for k in ("anchor_root_stages", "anchor_tail_stages",
+                  "points_per_stage", "full_every"):
+            if int(getattr(self, k)) < 0:
+                raise ValueError(f"[backward_scan] {k} 不得为负")
+        if int(self.backlog_cap) < 0:
+            raise ValueError("[backward_scan] backlog_cap 不得为负")
+        if self.offset_mode not in ("worker_iter", "iter"):
+            raise ValueError(
+                f"[backward_scan] offset_mode 只能是 worker_iter/iter，"
+                f"实际 {self.offset_mode!r}")
+
+    def describe(self) -> str:
+        if self.mode == "full":
+            return "full"
+        parts = [f"{self.mode}(block={self.block_size}"]
+        if self.anchor_root_stages:
+            parts.append(f"root={self.anchor_root_stages}")
+        if self.anchor_tail_stages:
+            parts.append(f"tail={self.anchor_tail_stages}")
+        if self.points_per_stage:
+            parts.append(f"points={self.points_per_stage}")
+        if self.full_every:
+            parts.append(f"full_every={self.full_every}")
+        return ",".join(parts) + ")"
+
+
+@dataclass
+class CutCapConfig:
+    """julia 割池的每阶段活跃割上限；默认关闭。"""
+
+    enabled: bool = False
+    per_stage: int = 0
+    policy: str = "nd_oldest"
+    min_keep: int = 1
+    batch: int = 10
+    recompute_dominance: bool = False
+
+    def __post_init__(self) -> None:
+        if int(self.per_stage) < 0:
+            raise ValueError("[cut_cap] per_stage 不得为负")
+        if self.enabled and int(self.per_stage) < 1:
+            raise ValueError("[cut_cap] enabled=true 需要 per_stage ≥ 1")
+        if self.policy not in ("nd_oldest", "oldest", "weakest"):
+            raise ValueError(
+                f"[cut_cap] policy 只能是 nd_oldest/oldest/weakest，"
+                f"实际 {self.policy!r}")
+        if int(self.min_keep) < 0:
+            raise ValueError("[cut_cap] min_keep 不得为负")
+        if int(self.batch) < 1:
+            raise ValueError("[cut_cap] batch 必须 ≥ 1")
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "off"
+        return (f"on  per_stage={self.per_stage}  policy={self.policy}"
+                f"  batch={self.batch}  min_keep={self.min_keep}")
+
+
+@dataclass
+class ForwardStartConfig:
+    """前向 MIP 的初始解热启动；默认 none = 现有冷启动。"""
+
+    mode: str = "none"
+    min_iter: int = 0
+    prob: float = 1.0
+    ramp_iters: int = 0
+    sa_iters: int = 10
+    sa_t0_frac: float = 0.02
+    sa_cooling: float = 0.9
+    sa_step: float = 1.0
+    target_frac: float = 1.0
+    time_budget: float = 0.02
+    require_feasible: bool = True
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("none", "prev", "lp_round", "sa", "sa_prev",
+                             "zero"):
+            raise ValueError(
+                f"[forward_start] mode 只能是 none/prev/lp_round/sa/sa_prev/zero，"
+                f"实际 {self.mode!r}")
+        if int(self.min_iter) < 0:
+            raise ValueError("[forward_start] min_iter 不得为负")
+        if not (0.0 <= float(self.prob) <= 1.0):
+            raise ValueError("[forward_start] prob 必须在 [0,1]")
+        if int(self.ramp_iters) < 0:
+            raise ValueError("[forward_start] ramp_iters 不得为负")
+        if int(self.sa_iters) < 0:
+            raise ValueError("[forward_start] sa_iters 不得为负")
+        if not (0.0 < float(self.sa_t0_frac)):
+            raise ValueError("[forward_start] sa_t0_frac 必须为正")
+        if not (0.0 < float(self.sa_cooling) <= 1.0):
+            raise ValueError("[forward_start] sa_cooling 必须在 (0,1]")
+        if float(self.sa_step) <= 0:
+            raise ValueError("[forward_start] sa_step 必须为正")
+        if not (0.0 < float(self.target_frac) <= 1.0):
+            raise ValueError("[forward_start] target_frac 必须在 (0,1]")
+        if float(self.time_budget) < 0:
+            raise ValueError("[forward_start] time_budget 不得为负")
+
+    def describe(self) -> str:
+        if self.mode == "none":
+            return "off"
+        return (f"{self.mode}  prob={self.prob:g}  min_iter={self.min_iter}"
+                f"  budget={self.time_budget:g}s")
+
+
+@dataclass
+class ForwardHeurConfig:
+    """前向策略启发式（q 扰动重解 / SA）；默认关闭。"""
+
+    enabled: bool = False
+    mode: str = "qperturb"
+    prob: float = 0.5
+    ramp_iters: int = 0
+    q_prob: float = 0.5
+    q_step: float = 1.0
+    resolve_prob: float = 1.0
+    dual_trials: bool = False
+    sa_iters: int = 10
+    sa_t0_frac: float = 0.02
+    sa_cooling: float = 0.9
+    sa_step: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("qperturb", "sa"):
+            raise ValueError(
+                f"[forward_heuristic] mode 只能是 qperturb/sa，实际 {self.mode!r}")
+        if not (0.0 <= float(self.prob) <= 1.0):
+            raise ValueError("[forward_heuristic] prob 必须在 [0,1]")
+        if not (0.0 <= float(self.q_prob) <= 1.0):
+            raise ValueError("[forward_heuristic] q_prob 必须在 [0,1]")
+        if not (0.0 <= float(self.resolve_prob) <= 1.0):
+            raise ValueError("[forward_heuristic] resolve_prob 必须在 [0,1]")
+        if float(self.q_step) <= 0:
+            raise ValueError("[forward_heuristic] q_step 必须为正")
+        if int(self.ramp_iters) < 0:
+            raise ValueError("[forward_heuristic] ramp_iters 不得为负")
+        if int(self.sa_iters) < 0:
+            raise ValueError("[forward_heuristic] sa_iters 不得为负")
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "off"
+        return (f"{self.mode}  prob={self.prob:g}  q_prob={self.q_prob:g}"
+                f"  q_step={self.q_step:g}")
 
 
 @dataclass
@@ -381,6 +613,10 @@ class SolverConfig:
     integer: IntegerConfig
     importance_sampling: ImportanceSamplingConfig
     cut_lift: CutLiftConfig
+    backward_scan: BackwardScanConfig
+    cut_cap: CutCapConfig
+    forward_start: ForwardStartConfig
+    forward_heuristic: ForwardHeurConfig
     # 并行
     n_processes: int
     threads_per_process: int
@@ -438,6 +674,18 @@ class SolverConfig:
     def cut_lift_enabled(self) -> bool:
         return bool(self.cut_lift.enabled)
 
+    @property
+    def heur_q_prob(self) -> float:
+        return float(self.forward_heuristic.q_prob)
+
+    @property
+    def heur_q_step(self) -> float:
+        return float(self.forward_heuristic.q_step)
+
+    @property
+    def heur_q_resolve_prob(self) -> float:
+        return float(self.forward_heuristic.resolve_prob)
+
     def __post_init__(self) -> None:
         if self.iterations < 0:
             raise ValueError(f"[training] iterations 不得为负，实际 {self.iterations}")
@@ -447,6 +695,9 @@ class SolverConfig:
         if self.cut_selection not in ("none", "lml1", "julia"):
             raise ValueError(f"[training] cut_selection 只能是 none/lml1/julia，"
                              f"实际 {self.cut_selection!r}")
+        if self.cut_cap.enabled and self.cut_selection != "julia":
+            raise ValueError(
+                "[cut_cap] 只能与 cut_selection=julia 一起使用")
         if self.cut_select_eps < 0:
             raise ValueError(f"[training] cut_select_eps 不得为负，"
                              f"实际 {self.cut_select_eps}")
@@ -517,6 +768,10 @@ class SolverConfig:
             f"  后向场景 {self.n_backward_samples or '全枚举'}"
             f"  割筛选 {self.cut_selection}"
             f"  阶段块 {self.stage_block_desc()}"
+            f"  后向扫描 {self.backward_scan.describe()}"
+            f"  割上限 {self.cut_cap.describe()}"
+            f"  前向起点 {self.forward_start.describe()}"
+            f"  前向启发 {self.forward_heuristic.describe()}"
             f"  整数 {self.integer.describe()}"
             f"  重要性采样 {self.importance_sampling.describe()}"
             f"  割提升 {self.cut_lift.describe()}"
@@ -594,7 +849,140 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
                                          "solver.toml/cut_lift")),
             min_round=int(_opt(cl_raw, "min_round", 50,
                                "solver.toml/cut_lift")),
+            warm_start=str(_opt(cl_raw, "warm_start", "lp",
+                                "solver.toml/cut_lift")),
+            warm_cache=bool(_opt(cl_raw, "warm_cache", False,
+                                 "solver.toml/cut_lift")),
+            warm_cache_max=int(_opt(cl_raw, "warm_cache_max", 512,
+                                    "solver.toml/cut_lift")),
+            schedule=str(_opt(cl_raw, "schedule", "",
+                              "solver.toml/cut_lift")),
+            lp_warmup_s=float(_opt(cl_raw, "lp_warmup_s", 0.0,
+                                   "solver.toml/cut_lift")),
+            lp_warmup_iters=int(_opt(cl_raw, "lp_warmup_iters", 0,
+                                     "solver.toml/cut_lift")),
+            cycle_lp_s=float(_opt(cl_raw, "cycle_lp_s", 0.0,
+                                  "solver.toml/cut_lift")),
+            cycle_lift_s=float(_opt(cl_raw, "cycle_lift_s", 0.0,
+                                    "solver.toml/cut_lift")),
+            scene_count=int(_opt(cl_raw, "scene_count", 0,
+                                 "solver.toml/cut_lift")),
+            point_prob=float(_opt(cl_raw, "point_prob", 1.0,
+                                  "solver.toml/cut_lift")),
+            every=int(_opt(cl_raw, "every", 1, "solver.toml/cut_lift")),
         )
+
+    bs_raw = raw.get("backward_scan")
+    if bs_raw is None:
+        backward_scan = BackwardScanConfig()
+    else:
+        if not isinstance(bs_raw, dict):
+            raise TypeError(f"配置 {path.name} 的 [backward_scan] 必须是表")
+        backward_scan = BackwardScanConfig(
+            mode=str(_opt(bs_raw, "mode", "full",
+                          "solver.toml/backward_scan")),
+            block_size=int(_opt(bs_raw, "block_size", 0,
+                                "solver.toml/backward_scan")),
+            anchor_root_stages=int(_opt(bs_raw, "anchor_root_stages", 0,
+                                        "solver.toml/backward_scan")),
+            anchor_tail_stages=int(_opt(bs_raw, "anchor_tail_stages", 0,
+                                        "solver.toml/backward_scan")),
+            points_per_stage=int(_opt(bs_raw, "points_per_stage", 0,
+                                      "solver.toml/backward_scan")),
+            backlog_cap=int(_opt(bs_raw, "backlog_cap", 4,
+                                 "solver.toml/backward_scan")),
+            full_every=int(_opt(bs_raw, "full_every", 0,
+                                "solver.toml/backward_scan")),
+            offset_mode=str(_opt(bs_raw, "offset_mode", "worker_iter",
+                                 "solver.toml/backward_scan")),
+            sync_at_window_end=bool(_opt(bs_raw, "sync_at_window_end", False,
+                                         "solver.toml/backward_scan")),
+        )
+
+    cc_raw = raw.get("cut_cap")
+    if cc_raw is None:
+        cut_cap = CutCapConfig()
+    else:
+        if not isinstance(cc_raw, dict):
+            raise TypeError(f"配置 {path.name} 的 [cut_cap] 必须是表")
+        cut_cap = CutCapConfig(
+            enabled=bool(_opt(cc_raw, "enabled", False,
+                              "solver.toml/cut_cap")),
+            per_stage=int(_opt(cc_raw, "per_stage", 0,
+                               "solver.toml/cut_cap")),
+            policy=str(_opt(cc_raw, "policy", "nd_oldest",
+                            "solver.toml/cut_cap")),
+            min_keep=int(_opt(cc_raw, "min_keep", 1,
+                              "solver.toml/cut_cap")),
+            batch=int(_opt(cc_raw, "batch", 10, "solver.toml/cut_cap")),
+            recompute_dominance=bool(_opt(cc_raw, "recompute_dominance", False,
+                                          "solver.toml/cut_cap")),
+        )
+
+    fs_raw = raw.get("forward_start")
+    if fs_raw is None:
+        forward_start = ForwardStartConfig()
+    else:
+        if not isinstance(fs_raw, dict):
+            raise TypeError(f"配置 {path.name} 的 [forward_start] 必须是表")
+        forward_start = ForwardStartConfig(
+            mode=str(_opt(fs_raw, "mode", "none",
+                          "solver.toml/forward_start")),
+            min_iter=int(_opt(fs_raw, "min_iter", 0,
+                              "solver.toml/forward_start")),
+            prob=float(_opt(fs_raw, "prob", 1.0,
+                            "solver.toml/forward_start")),
+            ramp_iters=int(_opt(fs_raw, "ramp_iters", 0,
+                                "solver.toml/forward_start")),
+            sa_iters=int(_opt(fs_raw, "sa_iters", 10,
+                              "solver.toml/forward_start")),
+            sa_t0_frac=float(_opt(fs_raw, "sa_t0_frac", 0.02,
+                                  "solver.toml/forward_start")),
+            sa_cooling=float(_opt(fs_raw, "sa_cooling", 0.9,
+                                  "solver.toml/forward_start")),
+            sa_step=float(_opt(fs_raw, "sa_step", 1.0,
+                               "solver.toml/forward_start")),
+            target_frac=float(_opt(fs_raw, "target_frac", 1.0,
+                                   "solver.toml/forward_start")),
+            time_budget=float(_opt(fs_raw, "time_budget", 0.02,
+                                   "solver.toml/forward_start")),
+            require_feasible=bool(_opt(fs_raw, "require_feasible", True,
+                                       "solver.toml/forward_start")),
+        )
+
+    fh_raw = raw.get("forward_heuristic")
+    if fh_raw is None:
+        forward_heuristic = ForwardHeurConfig()
+    else:
+        if not isinstance(fh_raw, dict):
+            raise TypeError(f"配置 {path.name} 的 [forward_heuristic] 必须是表")
+        forward_heuristic = ForwardHeurConfig(
+            enabled=bool(_opt(fh_raw, "enabled", False,
+                              "solver.toml/forward_heuristic")),
+            mode=str(_opt(fh_raw, "mode", "qperturb",
+                          "solver.toml/forward_heuristic")),
+            prob=float(_opt(fh_raw, "prob", 0.5,
+                            "solver.toml/forward_heuristic")),
+            ramp_iters=int(_opt(fh_raw, "ramp_iters", 0,
+                                "solver.toml/forward_heuristic")),
+            q_prob=float(_opt(fh_raw, "q_prob", 0.5,
+                              "solver.toml/forward_heuristic")),
+            q_step=float(_opt(fh_raw, "q_step", 1.0,
+                              "solver.toml/forward_heuristic")),
+            resolve_prob=float(_opt(fh_raw, "resolve_prob", 1.0,
+                                    "solver.toml/forward_heuristic")),
+            dual_trials=bool(_opt(fh_raw, "dual_trials", False,
+                                  "solver.toml/forward_heuristic")),
+            sa_iters=int(_opt(fh_raw, "sa_iters", 10,
+                              "solver.toml/forward_heuristic")),
+            sa_t0_frac=float(_opt(fh_raw, "sa_t0_frac", 0.02,
+                                  "solver.toml/forward_heuristic")),
+            sa_cooling=float(_opt(fh_raw, "sa_cooling", 0.9,
+                                  "solver.toml/forward_heuristic")),
+            sa_step=float(_opt(fh_raw, "sa_step", 1.0,
+                               "solver.toml/forward_heuristic")),
+        )
+
     cfg = SolverConfig(
         iterations=int(_req(tr, "iterations", "solver.toml/training")),
         forward_paths_per_process=int(
@@ -618,6 +1006,10 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
         integer=integer,
         importance_sampling=importance,
         cut_lift=cut_lift,
+        backward_scan=backward_scan,
+        cut_cap=cut_cap,
+        forward_start=forward_start,
+        forward_heuristic=forward_heuristic,
         n_processes=int(_req(pa, "n_processes", "solver.toml/parallel")),
         threads_per_process=int(_req(pa, "threads_per_process", "solver.toml/parallel")),
         n_simulations=int(_req(si, "n_simulations", "solver.toml/simulation")),
