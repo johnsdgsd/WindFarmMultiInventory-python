@@ -52,7 +52,7 @@ mip_rel_gap = 0.001       # MIP 相对 gap 容忍（0.1%）
 mip_time_limit = 5.0     # 单次 MIP 时限（秒）；到时限但有可行解就采用
 
 [output]
-tag = "speed_t60_e7_exact_prev100"
+tag = "speed_t60_e7_exact_prev60"
 results_root = "results"
 
 [cut_lift]
@@ -65,7 +65,7 @@ time_limit = 2.0
 rel_gap = 0.0
 abs_gap = 0.0
 safety_margin = 1e-6
-scene_count = 100
+scene_count = 60
 point_prob = 0.5
 every = 5
 warm_start = "prev"
