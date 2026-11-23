@@ -686,6 +686,26 @@ class SolverConfig:
     def heur_q_resolve_prob(self) -> float:
         return float(self.forward_heuristic.resolve_prob)
 
+    @property
+    def heur_target_frac(self) -> float:
+        return float(self.forward_heuristic.target_frac)
+
+    @property
+    def heur_sa_iters(self) -> int:
+        return int(self.forward_heuristic.sa_iters)
+
+    @property
+    def heur_sa_t0_frac(self) -> float:
+        return float(self.forward_heuristic.sa_t0_frac)
+
+    @property
+    def heur_sa_cooling(self) -> float:
+        return float(self.forward_heuristic.sa_cooling)
+
+    @property
+    def heur_sa_step(self) -> float:
+        return float(self.forward_heuristic.sa_step)
+
     def __post_init__(self) -> None:
         if self.iterations < 0:
             raise ValueError(f"[training] iterations 不得为负，实际 {self.iterations}")
