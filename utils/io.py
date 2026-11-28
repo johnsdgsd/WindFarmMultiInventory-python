@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .cut import FORMAT_VERSION, Cut
+from .cut import FORMAT_VERSION, LEGACY_VERSION, Cut
 
 LOG_HEADER = (" iteration    simulation      bound        time (s)"
               "     solves  pid")
@@ -152,10 +152,11 @@ def load_cuts(d, t_max: int, dim: int, name: str = "cuts.json") -> tuple[list, d
     """
     payload = load_json(d, name)
     ver = int(payload.get("version", 0))
-    if ver != FORMAT_VERSION:
+    if ver not in (FORMAT_VERSION, LEGACY_VERSION):
         raise ValueError(
-            f"{Path(d) / name} 的割格式版本 v{ver} ≠ 当前 v{FORMAT_VERSION}"
-            f"（模型结构已改，旧割不兼容 —— 铁律 4：必须全新训练，不要 resume）")
+            f"{Path(d) / name} 的割格式版本 v{ver} 不受支持"
+            f"（当前 v{FORMAT_VERSION}，只读兼容 v{LEGACY_VERSION}；"
+            f"旧割不兼容 —— 铁律 4：必须全新训练，不要 resume）")
     cuts = [[] for _ in range(t_max + 1)]
     for k, items in payload.get("cuts", {}).items():
         t = int(k)

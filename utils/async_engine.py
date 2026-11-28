@@ -22,6 +22,7 @@ import numpy as np
 
 from .cut import Cut, pack, trivial_cut
 from .cut_pool import CutPool
+from .multicut import build_groups, group_average, theta_specs
 
 
 def _solve_forward(sub, cfg, start=None):
@@ -52,9 +53,13 @@ def backward_scan_stages(T: int, round_id: int, wid: int, cfg):
         return list(range(T, 0, -1)), True
     W = max(1, int(getattr(bs, "block_size", 0) or 0))
     n_blk = (T + W - 1) // W
-    off = int(round_id) - 1
-    if str(getattr(bs, "offset_mode", "worker_iter")) == "worker_iter":
-        off += int(wid)
+    om = str(getattr(bs, "offset_mode", "worker_iter"))
+    if om == "worker":
+        off = int(wid)
+    elif om == "worker_iter":
+        off = int(round_id) - 1 + int(wid)
+    else:
+        off = int(round_id) - 1
     off %= n_blk
     lo = off * W + 1
     hi = min(T, lo + W - 1)
@@ -65,6 +70,9 @@ def backward_scan_stages(T: int, round_id: int, wid: int, cfg):
     tail = int(getattr(bs, "anchor_tail_stages", 0) or 0)
     if tail:
         stages.update(range(max(1, T - tail + 1), T + 1))
+    for t in (getattr(bs, "anchor_stages", ()) or ()):
+        if 1 <= int(t) <= T:
+            stages.add(int(t))
     full_every = int(getattr(bs, "full_every", 0) or 0)
     if full_every > 0 and int(round_id) % full_every == 0:
         return list(range(T, 0, -1)), True
@@ -127,6 +135,9 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
     # 一个模型对应一个「未来割阶段」s：求解第 t=s−1 期时使用 cuts[s]。
     # s=1 由虚拟阶段 0 使用；s=2..T+1 是普通真实阶段模型（base 同 t=1）。
     cut_models = {}
+    # per-stage theta 布局：K[s] 是 cut stage s 的 theta 数/权重。
+    groups = build_groups(prob, cfg)
+    K_spec, W_spec = theta_specs(cfg, T, len(prob.pool), groups)
     # 部分后向扫描：未扫描阶段的最新试探点，留给以后轮次。
     backlog = [[] for _ in range(T + 1)]
 
@@ -139,7 +150,8 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
             sub = make_sub(0, prob, cfg)
         else:
             sub = make_sub(1, prob, cfg)
-        sub.set_cuts(cuts[s], key=("init", s))
+        sub.set_cuts(cuts[s], key=("init", s),
+                     active_k=K_spec[s], weights=W_spec[s])
         cut_models[s] = sub
         return sub
 
@@ -360,7 +372,9 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                                 np.asarray(trial[tt][kk], dtype=float).copy())
                     if bs_cap > 0 and len(backlog[tt]) > bs_cap:
                         backlog[tt] = backlog[tt][-bs_cap:]
+            bwd_stage_s = {}
             for t in scan_stages:
+                t_stage0 = time.perf_counter()
                 sub = cut_model(t + 1)
                 stage_lift = bool(lift_this and (
                     lift_scope == "all"
@@ -445,26 +459,61 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                             lift_vals[j] = nu
                         elif stage_lift:
                             lift_vals[j] = lp_obj - float(beta_j @ xb)
-                    beta = grads.mean(axis=0)
-                    obj_lp = float(objs.mean())
-                    lift_used = False
-                    if stage_lift:
-                        # 与同步 worker 相同：提升值可能与 LP 割互有强弱，取 max。
-                        obj_lift = float(np.mean(lift_vals + grads @ xb))
-                        obj = max(obj_lift, obj_lp)
-                        lift_used = bool(obj_lift > obj_lp + 1e-12)
-                        lift_stats["n_cuts"] += 1
-                        lift_stats["n_mip"] += int(
-                            max(0, min(lift_n, len(inds)))
-                            if point_on else 0)
-                        lift_stats["gain_sum"] += obj - obj_lp
+                    K_gen = int(K_spec[t])
+                    if K_gen > 1:
+                        if stage_lift:
+                            raise RuntimeError(
+                                "multicut stage cannot use cut_lift")
+                        if groups is None or groups.n_groups != K_gen:
+                            raise RuntimeError(
+                                f"stage {t}: 分组数与 K={K_gen} 不一致")
+                        if len(inds) != len(prob.pool):
+                            raise RuntimeError(
+                                f"stage {t}: 多割必须枚举全部场景，"
+                                f"实际 {len(inds)}/{len(prob.pool)}")
+                        # 固定分组多割：组内场景斜率/目标值平均成一条割。
+                        sg = groups.scene_group[np.asarray(inds, dtype=int)]
+                        beta_g, obj_g, counts = group_average(
+                            grads, objs, sg, K_gen)
+                        want = groups.weights * len(prob.pool)
+                        if np.any(np.abs(counts - want) > 1e-9):
+                            raise RuntimeError(
+                                f"stage {t}: 组内场景数与固定权重不一致 "
+                                f"{counts.tolist()} vs {want.tolist()}")
+                        for g in range(K_gen):
+                            bg = beta_g[g]
+                            og = float(obj_g[g])
+                            c = Cut(float(og) - float(bg @ xb), bg, xb, t, og,
+                                    int(round_id), False, int(g))
+                            c.uid = ("w", wid, int(round_id), t, k, int(g))
+                            stage_cuts.append(c)
+                        # 额外保留全场景平均割，确保多割 LB 至少包含单割历史强度。
+                        beta_a = grads.mean(axis=0)
+                        obj_a = float(objs.mean())
+                        ca = Cut(float(obj_a) - float(beta_a @ xb), beta_a,
+                                 xb, t, obj_a, int(round_id), False, -1)
+                        ca.uid = ("w", wid, int(round_id), t, k, -1)
+                        stage_cuts.append(ca)
                     else:
-                        obj = obj_lp
-                    c = Cut(float(obj) - float(beta @ xb), beta, xb, t, obj,
-                            int(round_id))
-                    c.uid = ("w", wid, int(round_id), t, k)
-                    c.lifted = lift_used
-                    stage_cuts.append(c)
+                        beta = grads.mean(axis=0)
+                        obj_lp = float(objs.mean())
+                        lift_used = False
+                        if stage_lift:
+                            obj_lift = float(np.mean(lift_vals + grads @ xb))
+                            obj = max(obj_lift, obj_lp)
+                            lift_used = bool(obj_lift > obj_lp + 1e-12)
+                            lift_stats["n_cuts"] += 1
+                            lift_stats["n_mip"] += int(
+                                max(0, min(lift_n, len(inds)))
+                                if point_on else 0)
+                            lift_stats["gain_sum"] += obj - obj_lp
+                        else:
+                            obj = obj_lp
+                        c = Cut(float(obj) - float(beta @ xb), beta, xb,
+                                t, obj, int(round_id))
+                        c.uid = ("w", wid, int(round_id), t, k)
+                        c.lifted = lift_used
+                        stage_cuts.append(c)
                 # 割阶段 t 的模型 v=t 只服务第 t−1 期；当前后向正在用 t+1。
                 for c in stage_cuts:
                     add_cut(t, c)
@@ -473,6 +522,7 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                         and (T - t + 1) % block_size == 0):
                     sync_block(round_id, new_cuts, force=True)
                     new_cuts = [[] for _ in range(T + 2)]
+                bwd_stage_s[int(t)] = time.perf_counter() - t_stage0
             bwd_s = time.perf_counter() - t_bwd0
             for kk, vv in lift_stats_warm.items():
                 lift_stats[f"warm_{kk}"] = int(vv - lift_warm_0.get(kk, 0))
@@ -482,6 +532,7 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                            "skipped": sync_skipped - sync_skipped_0,
                            "wait_s": sync_wait_s - sync_wait_0},
                           {"fwd_s": fwd_s, "bwd_s": bwd_s,
+                           "bwd_stage": bwd_stage_s,
                            "n_scanned": len(scan_stages),
                            "scan_full": bool(scan_full),
                            "backlog": sum(len(b) for b in backlog),
@@ -519,11 +570,31 @@ class AsyncIterationEngine:
         self.log = log if log is not None else (lambda *a, **k: None)
         self.rng = np.random.default_rng(int(cfg.seed))
         self.n_scenes = len(prob.pool)
+        mc = getattr(self.cfg, "multicut", None)
+        self.groups = build_groups(self.prob, self.cfg)
+        self.multi_active = bool(
+            self.groups is not None and self.groups.n_groups > 1
+            and mc is not None and getattr(mc, "enabled", False))
+        self.multi_stages = (frozenset(int(t) for t in mc.stages)
+                             if self.multi_active else frozenset())
+        self.K_spec, self.W_spec = theta_specs(
+            cfg, self.T, self.n_scenes, self.groups)
         self.cuts = [[] for _ in range(self.T + 2)]
         for t in range(1, self.T + 1):
-            c = trivial_cut(t, self.initial_state, self.state_dim)
-            c.uid = ("init", t, 0)
-            self.cuts[t].append(c)
+            if self.multi_active and t in self.multi_stages:
+                for g in range(self.groups.n_groups):
+                    c = trivial_cut(t, self.initial_state, self.state_dim,
+                                    group=g)
+                    c.uid = ("init", t, "g", g)
+                    self.cuts[t].append(c)
+                c = trivial_cut(t, self.initial_state, self.state_dim,
+                                group=-1)
+                c.uid = ("init", t, "agg")
+                self.cuts[t].append(c)
+            else:
+                c = trivial_cut(t, self.initial_state, self.state_dim)
+                c.uid = ("init", t, 0)
+                self.cuts[t].append(c)
         self.cut_pool = None
         self.cut_deletion_minimum = int(getattr(cfg, "cut_deletion_minimum", 1))
         self.cut_cap_cfg = getattr(cfg, "cut_cap", None)
@@ -533,13 +604,19 @@ class AsyncIterationEngine:
         self.n_cap_evicted = 0
         if self.cut_selection == "julia":
             cap = self.cut_cap_cfg
+            per_k = (int(getattr(mc, "per_group_k", 50))
+                     if mc is not None else 50)
+            n_groups = (self.groups.n_groups
+                        if self.groups is not None else 0)
             self.cut_pool = CutPool(
                 self.T + 1, self.cut_deletion_minimum,
                 active_cap=int(getattr(cap, "per_stage", 0) or 0)
                 if getattr(cap, "enabled", False) else 0,
                 cap_policy=str(getattr(cap, "policy", "nd_oldest")),
                 cap_min_keep=int(getattr(cap, "min_keep", 1)),
-                cap_batch=int(getattr(cap, "batch", 10)))
+                cap_batch=int(getattr(cap, "batch", 10)),
+                multi_stages=self.multi_stages,
+                per_group_k=per_k, n_groups=n_groups)
             for t in range(1, self.T + 1):
                 self.cut_pool.seed(t, self.cuts[t])
                 self.cuts[t] = self.cut_pool.active(t)
@@ -579,6 +656,9 @@ class AsyncIterationEngine:
         self._last_lb = None
         self._prev_lb_delta = None
         self.n_solves = 0
+        self.bwd_multi_s = 0.0
+        self.bwd_single_s = 0.0
+        self.stage_bwd_s = {}
         self.n_iterations = 0
         self.last_iter = 0
         self.lb_best = 0.0
@@ -699,8 +779,8 @@ class AsyncIterationEngine:
         seen_active = self._view_active[wid]
         new_cuts, activate, deactivate = [], [], []
         for t in range(self.T + 2):
-            pool = self.cut_pool.pools.get(t)
-            active_now = [] if pool is None else pool.active
+            active_now = ([] if t == 0 or t > self.T
+                          else self.cut_pool.active(t))
             active_ids = {c.uid for c in active_now}
             # 只把“新且当前活跃”的割发给 worker；缓存中的非活跃割等复活时再发。
             new = []
@@ -790,7 +870,13 @@ class AsyncIterationEngine:
         """resume 后把已加载的活跃割装入 Julia 式缓存池。"""
         if self.cut_pool is None:
             return 0
-        self.cut_pool = CutPool(self.T + 1, self.cut_deletion_minimum)
+        mc = getattr(self.cfg, "multicut", None)
+        per_k = int(getattr(mc, "per_group_k", 50)) if mc is not None else 50
+        n_groups = self.groups.n_groups if self.groups is not None else 0
+        self.cut_pool = CutPool(
+            self.T + 1, self.cut_deletion_minimum,
+            multi_stages=self.multi_stages, per_group_k=per_k,
+            n_groups=n_groups)
         n = 0
         for t in range(1, self.T + 1):
             self.cut_pool.seed(t, self.cuts[t])
@@ -811,7 +897,15 @@ class AsyncIterationEngine:
             self.cuts[t] = list(cuts_by_stage[t])
         self.cut_pool = None
         if self.cut_selection == "julia":
-            self.cut_pool = CutPool(self.T + 1, self.cut_deletion_minimum)
+            mc = getattr(self.cfg, "multicut", None)
+            per_k = (int(getattr(mc, "per_group_k", 50))
+                     if mc is not None else 50)
+            n_groups = (self.groups.n_groups
+                        if self.groups is not None else 0)
+            self.cut_pool = CutPool(
+                self.T + 1, self.cut_deletion_minimum,
+                multi_stages=self.multi_stages, per_group_k=per_k,
+                n_groups=n_groups)
             for t in range(1, self.T + 1):
                 self.cut_pool.seed(t, self.cuts[t])
                 self.cuts[t] = self.cut_pool.active(t)
@@ -863,7 +957,9 @@ class AsyncIterationEngine:
         if self._lb_sub is None:
             self._lb_sub = self.make_sub(0, self.prob, self.cfg)
         key = (int(self.n_iterations), "lb")
-        self._lb_sub.assemble(pack(self.cuts[1], self.state_dim), key=key)
+        self._lb_sub.set_cuts(self.cuts[1], key=key,
+                              active_k=self.K_spec[1],
+                              weights=self.W_spec[1])
         self._lb_sub.set_state(self.initial_state)
         self._lb_sub.solve_lp()
         self.n_solves += 1
@@ -880,8 +976,9 @@ class AsyncIterationEngine:
             if self._lb_strict_sub is None:
                 self._lb_strict_sub = self.make_sub(0, self.prob, self.cfg)
             skey = (int(self.n_iterations), "lb_strict")
-            self._lb_strict_sub.assemble(
-                pack(strict_cuts, self.state_dim), key=skey)
+            self._lb_strict_sub.set_cuts(
+                strict_cuts, key=skey, active_k=self.K_spec[1],
+                weights=self.W_spec[1])
             self._lb_strict_sub.set_state(self.initial_state)
             self._lb_strict_sub.solve_lp()
             self.n_solves += 1
@@ -897,8 +994,36 @@ class AsyncIterationEngine:
         """当前全局割池的阶段 0 下界。"""
         return self._lower_bound()
 
+    def multicut_meta(self) -> dict:
+        mc = getattr(self.cfg, "multicut", None)
+        if (mc is None or not bool(getattr(mc, "enabled", False))
+                or self.groups is None):
+            return {"enabled": False}
+        d = self.groups.to_meta()
+        d.update({"enabled": True,
+                  "stages": [int(t) for t in mc.stages],
+                  "per_group_k": int(getattr(mc, "per_group_k", 0))})
+        return d
+
+    def check_multicut_meta(self, meta: dict) -> None:
+        """续训前核对分组口径；换了分组就不能混用旧割。"""
+        old = dict(meta.get("multicut") or {})
+        cur = self.multicut_meta()
+        if bool(old.get("enabled", False)) != bool(cur.get("enabled", False)):
+            raise SystemExit(
+                f"割文件的多割开关 {old.get('enabled', False)} 与当前配置 "
+                f"{cur.get('enabled', False)} 不一致，不能续训")
+        if not cur.get("enabled"):
+            return
+        for key in ("stages", "n_groups", "method", "group_hash"):
+            if old.get(key) != cur.get(key):
+                raise SystemExit(
+                    f"割文件的分组 {key}={old.get(key)!r} 与当前 "
+                    f"{cur.get(key)!r} 不一致，旧割不兼容（第 4 条铁律）")
+
     def meta(self) -> dict:
-        n_all = (sum(len(p.all_cuts) for p in self.cut_pool.pools.values())
+        n_all = (sum(len(self.cut_pool.all_cuts(t))
+                      for t in range(1, self.T + 1))
                  if self.cut_pool is not None else
                  sum(len(c) for c in self.cuts[1:self.T + 1]))
         n_lifted = sum(1 for c in self.cuts[1:self.T + 1]
@@ -912,6 +1037,7 @@ class AsyncIterationEngine:
                 "lambda0": getattr(self.prob, "lambda0", None),
                 "dirichlet_s": getattr(self.prob, "dirichlet_s", None),
                 "n_scenes": self.n_scenes,
+                "multicut": self.multicut_meta(),
                 "n_iterations": self.last_iter,
                 "n_cuts": sum(len(c) for c in self.cuts[1:self.T + 1]),
                 "n_all_cuts": n_all,
@@ -943,6 +1069,10 @@ class AsyncIterationEngine:
                 "n_sync_skipped": self.n_sync_skipped,
                 "sync_wait_s": self.n_sync_wait_s,
                 "n_cut_dropped": self.n_cut_dropped,
+                "bwd_multi_s": self.bwd_multi_s,
+                "bwd_single_s": self.bwd_single_s,
+                "bwd_stage_s": {str(k): v for k, v in
+                                sorted(self.stage_bwd_s.items())},
                 "integer_mode": bool(getattr(self.cfg, "integer_enabled", False)),
                 "integer_scope": str(getattr(self.cfg, "integer_scope", "none")),
                 "integer_rounding": str(getattr(self.cfg, "integer_rounding", "none")),
@@ -1028,6 +1158,18 @@ class AsyncIterationEngine:
                     total, n_solves, new_cuts = rest[:3]
                     lift_stats, sync_stats = {}, {}
                 perf_stats = rest[5] if len(rest) >= 6 else {}
+                stage_ts = perf_stats.get("bwd_stage") or {}
+                for tt, vv in stage_ts.items():
+                    tt = int(tt)
+                    self.stage_bwd_s[tt] = (self.stage_bwd_s.get(tt, 0.0)
+                                            + float(vv))
+                multi_s = sum(float(stage_ts.get(t, stage_ts.get(str(t), 0.0)))
+                              for t in self.multi_stages)
+                if not self.multi_stages:
+                    multi_s = 0.0
+                self.bwd_multi_s += multi_s
+                self.bwd_single_s += max(
+                    0.0, float(perf_stats.get("bwd_s", 0.0)) - multi_s)
                 t_merge0 = time.perf_counter()
                 self._merge(wid, new_cuts)
                 t_merge = time.perf_counter() - t_merge0
@@ -1068,6 +1210,9 @@ class AsyncIterationEngine:
                        "block_size": int(blk),
                        "fwd_s": float(perf_stats.get("fwd_s", 0.0)),
                        "bwd_s": float(perf_stats.get("bwd_s", 0.0)),
+                       "bwd_multi_s": float(multi_s),
+                       "bwd_single_s": float(max(
+                           0.0, float(perf_stats.get("bwd_s", 0.0)) - multi_s)),
                        "lb_s": float(t_lb),
                        "n_scanned": int(perf_stats.get("n_scanned", self.T)),
                        "scan_full": bool(perf_stats.get("scan_full", True)),

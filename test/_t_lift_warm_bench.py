@@ -24,9 +24,10 @@ CFG = ROOT / "test" / "_cfg_speed_t60_e2_lift_prev"
 
 def one(sub, state, scene, value, warm=None, *,
         time_limit=0.05, exact=False, rounded=False, fixed_mip=False):
-    sub.set_state(state)
+    sub.set_state(state, require_int=True)
     sub.set_scene(scene)
     sub.solve_lp()
+    lp_obj = float(sub.obj)
     pi = np.asarray(sub.gradient("dj"), dtype=float)
     src = "lp"
     if fixed_mip:
@@ -40,7 +41,9 @@ def one(sub, state, scene, value, warm=None, *,
                        value="exact" if exact else "best_bnd",
                        warm_values=warm, warm_source=src)
     info = sub.last_lift_info or {}
-    return b, float(info.get("elapsed", 0.0)), bool(info.get("start_ok"))
+    val = None if b is None else float(b) + float(pi @ np.asarray(state, float))
+    return (val, lp_obj, float(info.get("elapsed", 0.0)),
+            bool(info.get("start_ok")))
 
 
 def main():
@@ -62,21 +65,29 @@ def main():
         sub = make_stage_subproblem(t, prob, scfg)
         nxt = cuts[t + 1] if t < prob.T else []
         sub.assemble(pack(nxt, prob.state_dim), key=("bench", t))
-        state = np.asarray(cuts[t][0].state, dtype=float)
+        cs = [c for c in cuts[t] if c.it > 0]
+        c0 = sorted(cs, key=lambda c: c.it, reverse=True)[0]
+        state = np.asarray(c0.state, dtype=float)
         # 4 个策略；prev 需要先跑一次 lift 生成缓存
-        b, dt, ok = one(sub, state, scene, None, time_limit=args.limit,
-                        exact=args.exact)
-        print(f"{t}\t0\tlp\t{b:.6f}\t{dt:.4f}\t{ok}")
+        val, lp, dt, ok = one(sub, state, scene, None,
+                              time_limit=args.limit, exact=args.exact)
         prev = sub.last_lift_values()
+        gain = "None" if val is None else f"{val-lp:+.6f}"
+        print(f"{t}\t0\tlp\t{val}\t{dt:.4f}\t{ok}\t"
+              f"lp={lp:.6f}\tgain={gain}")
         for name, kw in (("rounded_lp", dict(rounded=True)),
                          ("fixed_mip", dict(fixed_mip=True))):
-            b, dt, ok = one(sub, state, scene, None, time_limit=args.limit,
-                            exact=args.exact, **kw)
-            print(f"{t}\t0\t{name}\t{b:.6f}\t{dt:.4f}\t{ok}")
+            val, lp2, dt, ok = one(sub, state, scene, None,
+                                   time_limit=args.limit, exact=args.exact, **kw)
+            gain = "None" if val is None else f"{val-lp2:+.6f}"
+            print(f"{t}\t0\t{name}\t{val}\t{dt:.4f}\t{ok}\t"
+                  f"lp={lp2:.6f}\tgain={gain}")
         if prev is not None:
-            b, dt, ok = one(sub, state, scene, None, warm=prev,
-                            time_limit=args.limit, exact=args.exact)
-            print(f"{t}\t0\tprev_lift\t{b:.6f}\t{dt:.4f}\t{ok}")
+            val, lp3, dt, ok = one(sub, state, scene, None, warm=prev,
+                                   time_limit=args.limit, exact=args.exact)
+            gain = "None" if val is None else f"{val-lp3:+.6f}"
+            print(f"{t}\t0\tprev_lift\t{val}\t{dt:.4f}\t{ok}\t"
+                  f"lp={lp3:.6f}\tgain={gain}")
         sub.free()
     print("LIFT_WARM_BENCH_OK")
 

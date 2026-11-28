@@ -1,6 +1,7 @@
 # _t_mip_lp_gap_diag.py — 只读诊断：固定状态 Q_MIP - Q_LP（已有 Tier2 cuts）。
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -22,19 +23,29 @@ N_SCENES = 10
 
 
 def main():
-    pcfg = load_problem_config(RESULT / "config" / "problem.toml")
-    scfg = load_solver_config(RESULT / "config" / "solver.toml")
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--run", default=str(RESULT))
+    ap.add_argument("--stages", default=",".join(str(x) for x in STAGES))
+    ap.add_argument("--anchors", type=int, default=N_ANCHORS)
+    ap.add_argument("--scenes", type=int, default=N_SCENES)
+    args = ap.parse_args()
+    result = Path(args.run)
+    stages = tuple(int(x) for x in args.stages.split(",") if x.strip())
+    n_anchors = int(args.anchors)
+    n_scenes = int(args.scenes)
+    pcfg = load_problem_config(result / "config" / "problem.toml")
+    scfg = load_solver_config(result / "config" / "solver.toml")
     prob = DefineProblem(pcfg)
-    cuts, _ = load_cuts(RESULT, prob.T, prob.state_dim)
+    cuts, _ = load_cuts(result, prob.T, prob.state_dim)
     rng = np.random.default_rng(2026)
-    scenes = rng.choice(len(prob.pool), size=N_SCENES, replace=False).tolist()
-    print(f"result={RESULT.name}  stages={STAGES}  scenes={N_SCENES}")
+    scenes = rng.choice(len(prob.pool), size=n_scenes, replace=False).tolist()
+    print(f"result={result.name}  stages={stages}  scenes={n_scenes}")
     print("stage anchor  n   mean_Qlp    mean_Qmip   mean_diff  max_diff  "
           "optimal/fallback")
     all_diff = []
-    for t in STAGES:
+    for t in stages:
         cs = [c for c in cuts[t] if c.it > 0]
-        cs = sorted(cs, key=lambda c: c.it, reverse=True)[:N_ANCHORS]
+        cs = sorted(cs, key=lambda c: c.it, reverse=True)[:n_anchors]
         next_cuts = None
         if t < prob.T and cuts[t + 1]:
             next_cuts = (np.array([c.alpha for c in cuts[t + 1]], float),

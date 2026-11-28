@@ -213,6 +213,16 @@ class ProblemData:
                 x[self.layout.ix_n(r, i)] = self.n0[r, i]
         return x
 
+    def failure_scores(self) -> np.ndarray:
+        """每个场景在初始机队下的单期期望失效数。
+
+        Θ[r,i,G] 是等级 i 本期直接失效的概率；用初始机队 n0 加权后得到一个
+        与决策无关的标量。固定分簇只用它排序，不进入模型约束。
+        """
+        n0 = np.asarray(self.n0, dtype=float)
+        return np.array([float(np.sum(th[:, :, self.G] * n0))
+                         for _, th in self.pool], dtype=float)
+
 
 def default_priority(N_R: int) -> dict:
     """默认调拨优先级表。N_R=5 时沿用 MutiInventory 的实测表。"""

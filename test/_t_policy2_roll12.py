@@ -259,14 +259,23 @@ def main():
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--horizon", type=int, default=12)
     ap.add_argument("--time-limit", type=float, default=10.0)
+    ap.add_argument("--sim-npz", default=None,
+                    help="可选：用 sim_3000paths.npz 的前 N 条 scene 做同路径对比")
     args = ap.parse_args()
     d = ROOT / args.dir
     prob = DefineProblem(load_problem_config(d / "config" / "problem.toml"))
     cfg = load_solver_config(d / "config" / "solver.toml")
     cuts, meta = load_cuts(d, prob.T, prob.state_dim)
-    rng = np.random.default_rng(args.seed)
-    sps = [rng.integers(0, len(prob.pool), size=prob.T).tolist()
-           for _ in range(args.paths)]
+    base_totals = None
+    if args.sim_npz:
+        z = np.load(ROOT / args.sim_npz, allow_pickle=True)
+        scene = np.asarray(z["scene"])[:args.paths]
+        base_totals = np.asarray(z["totals"], float)[:args.paths]
+        sps = [scene[i].astype(int).tolist() for i in range(len(scene))]
+    else:
+        rng = np.random.default_rng(args.seed)
+        sps = [rng.integers(0, len(prob.pool), size=prob.T).tolist()
+               for _ in range(args.paths)]
     print(f"rounds={meta.get('n_iterations')} H={args.horizon} "
           f"paths={args.paths}", flush=True)
     t0 = time.time()
@@ -284,6 +293,13 @@ def main():
     print(f"policy2 roll{args.horizon}: mean={arr.mean():.4f} "
           f"std={arr.std(ddof=1) if arr.size>1 else 0:.4f} se={se:.4f} "
           f"fallback={fb} time={time.time()-t0:.1f}s")
+    if base_totals is not None:
+        diff = arr - base_totals
+        print(f"same-path vs SDDP: sddp_mean={base_totals.mean():.4f} "
+              f"roll_mean={arr.mean():.4f} delta_mean={diff.mean():+.4f}")
+        print("per-path: " + ", ".join(
+            f"{a:.1f} vs {b:.1f} ({a-b:+.1f})"
+            for a, b in zip(arr, base_totals)))
     np.savez(ROOT / "test" / "_policy2_roll12_totals.npz", totals=arr)
 
 

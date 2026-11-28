@@ -20,7 +20,8 @@ import numpy as np
 # v5 → v6：Tier 2 全整数 n/N/F，N=Θn 改为尾累计确定性取整；初始 n0 整数化。
 # 各版割**语义不同、不可混用** —— load_cuts 会据此拦下旧目录，落实铁律 4
 # （模型改过就必须全新训练）。此后任何约束/状态/目标的改动都要再 +1。
-FORMAT_VERSION = 6
+FORMAT_VERSION = 7
+LEGACY_VERSION = 6
 
 
 @dataclass
@@ -48,12 +49,17 @@ class Cut:
     it: int
     # 是否由 released-state Lagrangian lift 生成；用于 strict LB 过滤。
     lifted: bool = False
+    # 多割：该割绑定的 theta/场景组；单割恒为 0。
+    group: int = 0
 
     def __post_init__(self) -> None:
         self.alpha = float(self.alpha)
         self.beta = np.asarray(self.beta, dtype=float).ravel()
         self.state = np.asarray(self.state, dtype=float).ravel()
         self.obj = float(self.obj)
+        self.group = int(self.group)
+        if self.group < -1:
+            raise ValueError(f"group 不得小于 -1: {self.group}")
         if self.beta.shape != self.state.shape:
             raise ValueError(f"beta/state 维度不一致: {self.beta.shape} vs {self.state.shape}")
 
@@ -72,21 +78,23 @@ class Cut:
         return {"alpha": self.alpha, "beta": self.beta.tolist(),
                 "state": self.state.tolist(), "stage": self.stage,
                 "obj": self.obj, "it": self.it,
-                "lifted": bool(self.lifted)}
+                "lifted": bool(self.lifted), "group": int(self.group)}
 
     @classmethod
     def from_dict(cls, d: dict) -> "Cut":
         return cls(alpha=d["alpha"], beta=d["beta"], state=d["state"],
                    stage=d["stage"], obj=d["obj"], it=d["it"],
-                   lifted=bool(d.get("lifted", False)))
+                   lifted=bool(d.get("lifted", False)),
+                   group=int(d.get("group", 0)))
 
 
-def trivial_cut(stage: int, state, dim: int) -> Cut:
+def trivial_cut(stage: int, state, dim: int, group: int = 0) -> Cut:
     """平凡割 alpha=0, beta=0。
 
     目标非负 ⇒ V_t >= 0 处处成立 ⇒ theta >= 0 永远有效，可作为割集的初始元素。
     """
-    return Cut(0.0, np.zeros(dim), np.asarray(state, dtype=float).ravel(), stage, 0.0, 0)
+    return Cut(0.0, np.zeros(dim), np.asarray(state, dtype=float).ravel(),
+               stage, 0.0, 0, False, int(group))
 
 
 def pack(cuts, dim: int) -> tuple[np.ndarray, np.ndarray]:

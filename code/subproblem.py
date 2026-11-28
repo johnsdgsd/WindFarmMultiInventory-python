@@ -78,6 +78,7 @@ class StageSubproblem:
         self._last_mip = False
         self._last_lift_info = None
         self._last_lift_values = None
+        self._last_lift_xin = None
         self._link_rows = {}
         self._tail_rows = {}
         self._row_sum_rows = {}
@@ -114,8 +115,11 @@ class StageSubproblem:
         q_in = [xin[Ly.ix_q(r)] for r in range(N_R)]
         q_out = [xout[Ly.ix_q(r)] for r in range(N_R)]
 
-        # 未来成本变量：base 里就位，由 assemble 决定它进不进目标。
+        # 未来成本变量：base 里先放 theta0；多割 group 按需懒创建。
         self._theta = m.addVar(lb=-INF, ub=INF, obj=0.0, name="theta")
+        self._thetas = [self._theta]
+        self._theta_weights = np.zeros(1, dtype=float)
+        self._active_k = 1
 
         if self.is_virtual:
             # 虚拟首阶段：(2) 容量约束出侧；q_out 是唯一自由决策；目标只有 theta
@@ -261,47 +265,74 @@ class StageSubproblem:
         self._state_coeff[name] = a
 
     # ---------------------------------------------------------------- 拼装
-    def assemble(self, cuts_next, key=None) -> "StageSubproblem":
-        """把未来成本割拼装到 base 上。key 与上次相同则跳过。"""
-        if key is not None and key == self._cut_key:
-            return self
-        m = self.model
-        if self._cut_rows:
-            m.remove(list(self._cut_rows))
-            self._cut_rows = []
+    def _ensure_theta(self, g: int):
+        g = int(g)
+        while len(self._thetas) <= g:
+            v = self.model.addVar(lb=0.0, ub=INF, obj=0.0,
+                                  name=f"theta_{len(self._thetas)}")
+            self._thetas.append(v)
+        return self._thetas[g]
 
-        if cuts_next is None or len(cuts_next[0]) == 0:
-            # 末阶段或空割集：theta 钉在 0。空割集必须走这里，否则 LP 无界。
-            m.setInfo(COPT.Info.LB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.UB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.Obj, [self._theta], 0.0)
+    def _install_theta(self, active_k: int, weights=None) -> None:
+        """安装 active_k 个 theta 的界/目标；其余 theta 钉 0。"""
+        active_k = int(active_k)
+        if active_k < 0:
+            raise ValueError(f"active_k 不得为负: {active_k}")
+        if active_k == 0:
+            for v in self._thetas:
+                self.model.setInfo(COPT.Info.LB, [v], 0.0)
+                self.model.setInfo(COPT.Info.UB, [v], 0.0)
+                self.model.setInfo(COPT.Info.Obj, [v], 0.0)
+            self._theta_weights = np.zeros(len(self._thetas))
+            self._active_k = 0
+            return
+        self._ensure_theta(active_k - 1)
+        if weights is None:
+            w = (np.array([1.0]) if active_k == 1
+                 else np.full(active_k, 1.0 / active_k))
         else:
-            alpha, beta = cuts_next
-            xout = self.x_out
-            rows = []
-            for i in range(len(alpha)):
-                b = beta[i]
-                nz = np.nonzero(np.abs(b) > CUT_EPS)[0]
-                expr = LinExpr()
-                expr.reserve(nz.size + 1)
-                expr.addTerm(self._theta, 1.0)
-                if nz.size:
-                    expr.addTerms([xout[j] for j in nz], -b[nz])
-                rows.append(m.addConstr(expr >= float(alpha[i]), name=f"cut_{i}"))
-            self._cut_rows = rows
-            m.setInfo(COPT.Info.LB, [self._theta], -INF)
-            m.setInfo(COPT.Info.UB, [self._theta], INF)
-            m.setInfo(COPT.Info.Obj, [self._theta], 1.0)
-        self._cut_key = key
-        return self
+            w = np.asarray(weights, dtype=float).ravel()
+            if w.size != active_k:
+                raise ValueError(f"weights 长度 {w.size} != active_k {active_k}")
+            if abs(float(w.sum()) - 1.0) > 1e-9:
+                raise ValueError(f"weights 之和 {w.sum():.12g} != 1")
+        for i, v in enumerate(self._thetas):
+            if i < active_k:
+                lb = -INF if active_k == 1 else 0.0
+                self.model.setInfo(COPT.Info.LB, [v], lb)
+                self.model.setInfo(COPT.Info.UB, [v], INF)
+                self.model.setInfo(COPT.Info.Obj, [v], float(w[i]))
+            else:
+                self.model.setInfo(COPT.Info.LB, [v], 0.0)
+                self.model.setInfo(COPT.Info.UB, [v], 0.0)
+                self.model.setInfo(COPT.Info.Obj, [v], 0.0)
+        self._theta_weights = np.zeros(len(self._thetas))
+        self._theta_weights[:active_k] = w
+        self._active_k = active_k
+
+    def _pin_thetas(self) -> None:
+        for v in self._thetas:
+            self.model.setInfo(COPT.Info.LB, [v], 0.0)
+            self.model.setInfo(COPT.Info.UB, [v], 0.0)
+            self.model.setInfo(COPT.Info.Obj, [v], 0.0)
+
+    def _unpin_theta(self) -> None:
+        self._install_theta(self._active_k,
+                            self._theta_weights[:self._active_k])
 
     def _add_cut_row(self, c):
-        """给一条 Cut 加割行；调用方负责 theta 的界/目标。"""
+        """给一条 Cut 加割行；group=-1 约束加权 theta 和。"""
+        g = int(getattr(c, "group", 0))
         b = np.asarray(c.beta, dtype=float)
         nz = np.nonzero(np.abs(b) > CUT_EPS)[0]
         expr = LinExpr()
-        expr.reserve(nz.size + 1)
-        expr.addTerm(self._theta, 1.0)
+        expr.reserve(nz.size + max(1, self._active_k))
+        if g < 0:
+            for i in range(self._active_k):
+                expr.addTerm(self._thetas[i], float(self._theta_weights[i]))
+        else:
+            th = self._ensure_theta(g)
+            expr.addTerm(th, 1.0)
         if nz.size:
             expr.addTerms([self.x_out[j] for j in nz], -b[nz])
         row = self.model.addConstr(expr >= float(c.alpha),
@@ -311,28 +342,86 @@ class StageSubproblem:
         self._cut_uids[c.uid] = row
         return row
 
-    def _unpin_theta(self) -> None:
+    def assemble(self, cuts_next, key=None, *, active_k=None,
+                 weights=None) -> "StageSubproblem":
+        """把未来成本割拼装到 base 上；支持 (alpha,beta,groups)。"""
+        ak = 1 if active_k is None else int(active_k)
+        if weights is None:
+            w = (np.array([1.0]) if ak == 1
+                 else np.full(ak, 1.0 / ak))
+        else:
+            w = np.asarray(weights, dtype=float).ravel()
+        groups = None
+        if cuts_next is not None and len(cuts_next) >= 3:
+            alpha, beta, groups = cuts_next[0], cuts_next[1], cuts_next[2]
+            groups = np.asarray(groups, dtype=int).ravel()
+            if active_k is None:
+                ak = int(groups.max()) + 1 if groups.size else 1
+                w = (np.array([1.0]) if ak == 1
+                     else np.full(ak, 1.0 / ak))
+        elif cuts_next is not None:
+            alpha, beta = cuts_next[0], cuts_next[1]
+        else:
+            alpha, beta = np.zeros(0), np.zeros((0, self.layout.dim))
+        ckey = (key, ak, tuple(np.round(w, 15)))
+        if key is not None and ckey == self._cut_key:
+            return self
         m = self.model
-        m.setInfo(COPT.Info.LB, [self._theta], -INF)
-        m.setInfo(COPT.Info.UB, [self._theta], INF)
-        m.setInfo(COPT.Info.Obj, [self._theta], 1.0)
+        if self._cut_rows:
+            m.remove(list(self._cut_rows))
+            self._cut_rows = []
+        self._install_theta(ak, w)
+        if not alpha.size:
+            self._pin_thetas()
+        if alpha.size:
+            if groups is None:
+                groups = np.zeros(alpha.size, dtype=int)
+            if groups.size != alpha.size:
+                raise ValueError(f"groups 长度 {groups.size} != cuts {alpha.size}")
+            if np.any(groups < -1) or np.any(groups >= ak):
+                raise ValueError(f"cut group 超出 [-1,{ak-1}]")
+            for i in range(len(alpha)):
+                b = beta[i]
+                nz = np.nonzero(np.abs(b) > CUT_EPS)[0]
+                expr = LinExpr()
+                expr.reserve(nz.size + max(1, ak))
+                g = int(groups[i])
+                if g < 0:
+                    for k in range(ak):
+                        expr.addTerm(self._thetas[k], float(w[k]))
+                else:
+                    expr.addTerm(self._thetas[g], 1.0)
+                if nz.size:
+                    expr.addTerms([self.x_out[j] for j in nz], -b[nz])
+                self._cut_rows.append(m.addConstr(
+                    expr >= float(alpha[i]), name=f"cut_{i}"))
+        self._cut_key = ckey
+        return self
 
-    def set_cuts(self, cuts, key=None) -> "StageSubproblem":
-        """用带 uid 的 Cut 列表整体设置割集（异步 worker 初始化用）。"""
+    def set_cuts(self, cuts, key=None, *, active_k=None,
+                 weights=None) -> "StageSubproblem":
+        """用带 uid 的 Cut 列表整体设置割集。"""
         m = self.model
         if self._cut_rows:
             m.remove(list(self._cut_rows))
         self._cut_rows = []
         self._cut_uids = {}
-        if not cuts:
-            m.setInfo(COPT.Info.LB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.UB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.Obj, [self._theta], 0.0)
+        if active_k is None:
+            gmax = max((int(getattr(c, "group", 0)) for c in cuts), default=0)
+            ak = gmax + 1 if cuts else 1
         else:
-            self._unpin_theta()
-            for c in cuts:
-                self._add_cut_row(c)
-        self._cut_key = key
+            ak = int(active_k)
+        if weights is None:
+            w = (np.array([1.0]) if ak == 1
+                 else np.full(ak, 1.0 / ak))
+        else:
+            w = np.asarray(weights, dtype=float).ravel()
+        self._install_theta(ak, w)
+        if not cuts:
+            self._pin_thetas()
+        for c in cuts:
+            self._add_cut_row(c)
+        self._cut_key = (key, ak, tuple(np.round(w, 15)))
         return self
 
     def append_cuts(self, cuts) -> "StageSubproblem":
@@ -340,7 +429,11 @@ class StageSubproblem:
         if not cuts:
             return self
         if not self._cut_rows:
-            self._unpin_theta()
+            if self._active_k <= 0:
+                self._active_k = 1
+            self._install_theta(self._active_k,
+                                self._theta_weights[:self._active_k]
+                                if self._theta_weights.size else np.array([1.0]))
         for c in cuts:
             self._add_cut_row(c)
         self._cut_key = None
@@ -357,10 +450,7 @@ class StageSubproblem:
             self.model.remove(rows)
         self._cut_rows = list(self._cut_uids.values())
         if not self._cut_rows:
-            m = self.model
-            m.setInfo(COPT.Info.LB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.UB, [self._theta], 0.0)
-            m.setInfo(COPT.Info.Obj, [self._theta], 0.0)
+            self._pin_thetas()
         self._cut_key = None
         return len(rows)
 
@@ -529,6 +619,8 @@ class StageSubproblem:
         """
         if self.is_virtual:
             raise RuntimeError("solve_lift 只用于真实阶段")
+        if self._active_k > 1:
+            raise RuntimeError("多割阶段不支持单 theta cut lift")
         if self._state_vec is None or self._scene is None:
             raise RuntimeError("solve_lift 前必须 set_state 和 set_scene")
         if value not in ("exact", "best_bnd", "best_obj"):
@@ -584,8 +676,11 @@ class StageSubproblem:
             try:
                 self._last_lift_values = tuple(
                     float(v) for v in ce.values(m, all_vars))
+                self._last_lift_xin = np.asarray(
+                    ce.values(m, xin), dtype=float).copy()
             except Exception:
                 self._last_lift_values = None
+                self._last_lift_xin = None
         finally:
             if info is not None:
                 info["warm_source"] = str(warm_source)
@@ -604,6 +699,10 @@ class StageSubproblem:
     def last_lift_values(self):
         """上一次 solve_lift 的解向量（与 getVars() 同序）；不可用返回 None。"""
         return self._last_lift_values
+
+    def last_lift_xin(self):
+        """上一次 solve_lift 的释放状态 x_in 取值；不可用返回 None。"""
+        return self._last_lift_xin
 
     def solution_values(self):
         """当前模型求解结果的完整变量向量（getVars 同序）。"""
@@ -630,7 +729,10 @@ class StageSubproblem:
         return float(self._obj)
 
     def theta_value(self) -> float:
-        return float(ce.values(self.model, self._theta))
+        if not self._thetas:
+            return 0.0
+        vals = np.asarray(ce.values(self.model, self._thetas), dtype=float)
+        return float(np.dot(self._theta_weights, vals))
 
     def stage_cost(self) -> float:
         """本期真实成本（不含 theta）。"""

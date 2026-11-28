@@ -431,6 +431,7 @@ class BackwardScanConfig:
     block_size: int = 0
     anchor_root_stages: int = 0
     anchor_tail_stages: int = 0
+    anchor_stages: tuple[int, ...] = ()
     points_per_stage: int = 0
     backlog_cap: int = 4
     full_every: int = 0
@@ -453,9 +454,14 @@ class BackwardScanConfig:
                 raise ValueError(f"[backward_scan] {k} 不得为负")
         if int(self.backlog_cap) < 0:
             raise ValueError("[backward_scan] backlog_cap 不得为负")
-        if self.offset_mode not in ("worker_iter", "iter"):
+        stages = tuple(int(t) for t in self.anchor_stages)
+        if any(t < 1 for t in stages):
             raise ValueError(
-                f"[backward_scan] offset_mode 只能是 worker_iter/iter，"
+                f"[backward_scan] anchor_stages 必须是正阶段号，实际 {stages!r}")
+        self.anchor_stages = stages
+        if self.offset_mode not in ("worker_iter", "iter", "worker"):
+            raise ValueError(
+                f"[backward_scan] offset_mode 只能是 worker_iter/iter/worker，"
                 f"实际 {self.offset_mode!r}")
 
     def describe(self) -> str:
@@ -466,6 +472,8 @@ class BackwardScanConfig:
             parts.append(f"root={self.anchor_root_stages}")
         if self.anchor_tail_stages:
             parts.append(f"tail={self.anchor_tail_stages}")
+        if self.anchor_stages:
+            parts.append(f"anchor={list(self.anchor_stages)}")
         if self.points_per_stage:
             parts.append(f"points={self.points_per_stage}")
         if self.full_every:
@@ -595,6 +603,54 @@ class ForwardHeurConfig:
 
 
 @dataclass
+class MultiCutConfig:
+    """阶段相关的固定分组多割配置。
+
+    enabled=false 时完全保持单割；stages 是产生多割的割阶段。
+    场景按 group_method 固定分组，每组一个未来成本变量；
+    per_group_k 是每组活跃割上限（0 = 不设上限），保留与否仍由割池决定。
+    """
+
+    enabled: bool = False
+    stages: tuple[int, ...] = ()
+    n_groups: int = 4
+    group_method: str = "failure_quantile"
+    per_group_k: int = 50
+
+    def __post_init__(self) -> None:
+        stages = tuple(int(t) for t in self.stages)
+        if any(t < 1 for t in stages):
+            raise ValueError(f"[multicut] stages 必须是正阶段号: {stages!r}")
+        if len(set(stages)) != len(stages):
+            raise ValueError("[multicut] stages 不得重复")
+        self.stages = stages
+        method = str(self.group_method)
+        if method == "scenario":
+            if int(self.n_groups) != 0:
+                raise ValueError(
+                    "[multicut] group_method=scenario 时 n_groups 必须为 0"
+                    "（每个场景一组）")
+        elif method == "failure_quantile":
+            if int(self.n_groups) < 1:
+                raise ValueError(
+                    "[multicut] group_method=failure_quantile 时 n_groups 必须 >= 1")
+        else:
+            raise ValueError(
+                f"[multicut] group_method 只能是 scenario/failure_quantile，"
+                f"实际 {self.group_method!r}")
+        if int(self.per_group_k) < 0:
+            raise ValueError("[multicut] per_group_k 必须 >= 0（0 = 不设每组上限）")
+
+    def describe(self) -> str:
+        if not self.enabled:
+            return "off"
+        cap = "off" if int(self.per_group_k) == 0 else str(self.per_group_k)
+        groups = "每个场景一组" if self.group_method == "scenario" \
+            else str(self.n_groups)
+        return (f"stages={list(self.stages)} groups={groups} "
+                f"method={self.group_method} per-group-cap={cap}")
+
+@dataclass
 class SolverConfig:
     # 训练
     iterations: int
@@ -617,6 +673,7 @@ class SolverConfig:
     cut_cap: CutCapConfig
     forward_start: ForwardStartConfig
     forward_heuristic: ForwardHeurConfig
+    multicut: MultiCutConfig
     # 并行
     n_processes: int
     threads_per_process: int
@@ -718,6 +775,23 @@ class SolverConfig:
         if self.cut_cap.enabled and self.cut_selection != "julia":
             raise ValueError(
                 "[cut_cap] 只能与 cut_selection=julia 一起使用")
+        if self.multicut.enabled:
+            if self.n_backward_samples != 0:
+                raise ValueError(
+                    "[multicut] 要求 n_backward_samples=0（组割必须全池枚举）")
+            if self.cut_selection != "julia":
+                raise ValueError(
+                    "[multicut] 只支持 cut_selection=julia（割的保留必须交给分组割池）")
+            if self.cut_lift.enabled:
+                raise ValueError(
+                    "[multicut] 不允许与 cut_lift 同时开启（多未来成本变量与单变量 lift 冲突）")
+            if self.stage_block_size != 0 or self.stage_block_adaptive:
+                raise ValueError(
+                    "[multicut] 要求关闭阶段块（stage_block_size=0 且 "
+                    "stage_block_adaptive=false），每轮必须扫描全部阶段")
+            if str(getattr(self.backward_scan, "mode", "full")) != "full":
+                raise ValueError(
+                    "[multicut] 要求 [backward_scan].mode=full，不能跳过阶段")
         if self.cut_select_eps < 0:
             raise ValueError(f"[training] cut_select_eps 不得为负，"
                              f"实际 {self.cut_select_eps}")
@@ -787,6 +861,7 @@ class SolverConfig:
             f"（{self.forward_paths_per_process} × {self.n_processes} 进程）"
             f"  后向场景 {self.n_backward_samples or '全枚举'}"
             f"  割筛选 {self.cut_selection}"
+            f"  多割 {self.multicut.describe()}"
             f"  阶段块 {self.stage_block_desc()}"
             f"  后向扫描 {self.backward_scan.describe()}"
             f"  割上限 {self.cut_cap.describe()}"
@@ -907,6 +982,8 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
                                         "solver.toml/backward_scan")),
             anchor_tail_stages=int(_opt(bs_raw, "anchor_tail_stages", 0,
                                         "solver.toml/backward_scan")),
+            anchor_stages=tuple(int(t) for t in _opt(
+                bs_raw, "anchor_stages", [], "solver.toml/backward_scan")),
             points_per_stage=int(_opt(bs_raw, "points_per_stage", 0,
                                       "solver.toml/backward_scan")),
             backlog_cap=int(_opt(bs_raw, "backlog_cap", 4,
@@ -1003,6 +1080,26 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
                                "solver.toml/forward_heuristic")),
         )
 
+    mc_raw = raw.get("multicut")
+    if mc_raw is None:
+        multicut = MultiCutConfig()
+    else:
+        if not isinstance(mc_raw, dict):
+            raise TypeError(f"配置 {path.name} 的 [multicut] 必须是表")
+        if "per_scenario_k" in mc_raw:
+            raise ValueError(
+                "solver.toml/multicut 的 per_scenario_k 已改为 per_group_k；"
+                "固定分组不再按“每场景”保留割")
+        multicut = MultiCutConfig(
+            enabled=bool(_req(mc_raw, "enabled", "solver.toml/multicut")),
+            stages=tuple(int(t) for t in _req(
+                mc_raw, "stages", "solver.toml/multicut")),
+            n_groups=int(_req(mc_raw, "n_groups", "solver.toml/multicut")),
+            group_method=str(_req(mc_raw, "group_method",
+                                  "solver.toml/multicut")),
+            per_group_k=int(_req(mc_raw, "per_group_k",
+                                 "solver.toml/multicut")),
+        )
     cfg = SolverConfig(
         iterations=int(_req(tr, "iterations", "solver.toml/training")),
         forward_paths_per_process=int(
@@ -1030,6 +1127,7 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
         cut_cap=cut_cap,
         forward_start=forward_start,
         forward_heuristic=forward_heuristic,
+        multicut=multicut,
         n_processes=int(_req(pa, "n_processes", "solver.toml/parallel")),
         threads_per_process=int(_req(pa, "threads_per_process", "solver.toml/parallel")),
         n_simulations=int(_req(si, "n_simulations", "solver.toml/simulation")),

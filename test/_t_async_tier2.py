@@ -72,7 +72,8 @@ def main():
     log = TrainingLog(d, "sddp_training_log.csv")
     speed_fields = [
         "iter", "lb", "lb_strict", "sim", "time", "solves",
-        "fwd_s", "bwd_s", "lb_s", "t_merge", "sync_wait_s",
+        "fwd_s", "bwd_s", "bwd_multi_s", "bwd_single_s",
+        "lb_s", "t_merge", "sync_wait_s",
         "sync_skipped", "n_cuts", "block_size",
         "n_scanned", "scan_full", "backlog",
         "fs_attempt", "fs_used", "fs_lp_extra",

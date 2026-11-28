@@ -106,6 +106,7 @@ def main(*, config_dir: str = "config", iterations: int | None = None,
     try:
         if resume_dir is not None:
             cuts, meta = load_cuts(d, prob.T, prob.state_dim)
+            eng.check_multicut_meta(meta)
             m_int = bool(meta.get("integer_mode", False))
             m_scope = str(meta.get("integer_scope", "none"))
             m_round = str(meta.get("integer_rounding", "none"))

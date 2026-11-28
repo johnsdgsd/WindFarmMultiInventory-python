@@ -180,34 +180,104 @@ class StageCutPool:
 
 
 class CutPool:
-    """按 stage 管理的 SDDP.jl 风格割池。"""
+    """按 stage 管理割池。
+
+    单割阶段用一个 Julia 式 StageCutPool；多割阶段每组一个独立 StageCutPool，
+    另加一个全场景平均割池。每组的活跃上限只控制规模，历史割仍可复活。
+    """
 
     def __init__(self, T: int, deletion_minimum: int = 1, *,
                  active_cap: int = 0, cap_policy: str = "nd_oldest",
-                 cap_min_keep: int = 1, cap_batch: int = 10):
+                 cap_min_keep: int = 1, cap_batch: int = 10,
+                 multi_stages=(), per_group_k: int = 50,
+                 n_groups: int = 0):
         self.T = int(T)
-        self.pools = {
-            t: StageCutPool(
-                t, int(deletion_minimum),
-                active_cap=int(active_cap), cap_policy=str(cap_policy),
-                cap_min_keep=int(cap_min_keep), cap_batch=int(cap_batch))
-            for t in range(1, self.T + 1)}
+        self.multi_stages = frozenset(int(t) for t in (multi_stages or ()))
+        self.per_group_k = max(0, int(per_group_k))
+        self.n_groups = int(n_groups)
+        self.pools = {}
+        self.multi = {}
+        self.multi_agg = {}
+        self.deletion_minimum = int(deletion_minimum)
+        for t in range(1, self.T + 1):
+            if t in self.multi_stages:
+                self.multi[t] = {}
+                self.multi_agg[t] = StageCutPool(
+                    t, int(deletion_minimum),
+                    active_cap=0, cap_policy="nd_oldest",
+                    cap_min_keep=1, cap_batch=1)
+            else:
+                self.pools[t] = StageCutPool(
+                    t, int(deletion_minimum),
+                    active_cap=int(active_cap), cap_policy=str(cap_policy),
+                    cap_min_keep=int(cap_min_keep), cap_batch=int(cap_batch))
+
+    def _multi(self, t: int) -> bool:
+        return int(t) in self.multi_stages
+
+    def _check_group(self, g: int) -> int:
+        g = int(g)
+        if g < -1:
+            raise ValueError(f"cut group 不得小于 -1: {g}")
+        if g >= 0 and self.n_groups > 0 and g >= self.n_groups:
+            raise ValueError(
+                f"cut group {g} 超出当前组数 {self.n_groups}（旧割不兼容）")
+        return g
+
+    def _group_pool(self, t: int, g: int) -> StageCutPool:
+        pool = self.multi[t].get(g)
+        if pool is None:
+            pool = StageCutPool(
+                t, self.deletion_minimum,
+                active_cap=self.per_group_k, cap_policy="nd_oldest",
+                cap_min_keep=1, cap_batch=1)
+            self.multi[t][g] = pool
+        return pool
 
     def cap_stats(self) -> tuple[int, int]:
         ev = sum(p.n_cap_evicted for p in self.pools.values())
         evs = sum(p.n_cap_events for p in self.pools.values())
+        for pools in self.multi.values():
+            ev += sum(p.n_cap_evicted for p in pools.values())
+            evs += sum(p.n_cap_events for p in pools.values())
+        for p in self.multi_agg.values():
+            ev += p.n_cap_evicted
+            evs += p.n_cap_events
         return ev, evs
 
     def seed(self, t: int, cuts) -> None:
-        self.pools[t].seed(cuts)
+        if self._multi(t):
+            for c in cuts:
+                g = self._check_group(int(getattr(c, "group", 0)))
+                if g < 0:
+                    self.multi_agg[t].seed([c])
+                else:
+                    self._group_pool(t, g).seed([c])
+        else:
+            self.pools[t].seed(cuts)
 
     def add(self, t: int, cut: Cut):
+        if self._multi(t):
+            g = self._check_group(int(getattr(cut, "group", 0)))
+            if g < 0:
+                return self.multi_agg[t].add(cut)
+            return self._group_pool(t, g).add(cut)
         return self.pools[t].add(cut)
 
     def active(self, t: int) -> list[Cut]:
+        if self._multi(t):
+            out = list(self.multi_agg[t].active_cuts())
+            for g in sorted(self.multi[t]):
+                out.extend(self.multi[t][g].active_cuts())
+            return out
         return self.pools[t].active_cuts()
 
     def all_cuts(self, t: int) -> list[Cut]:
+        if self._multi(t):
+            out = list(self.multi_agg[t].all_cuts)
+            for g in sorted(self.multi[t]):
+                out.extend(self.multi[t][g].all_cuts)
+            return out
         return self.pools[t].all_cuts
 
     def all_by_stage(self) -> list[list[Cut]]:
@@ -223,6 +293,6 @@ class CutPool:
         return out
 
     def counts(self) -> tuple[int, int]:
-        active = sum(len(p.active) for p in self.pools.values())
-        total = sum(len(p.all_cuts) for p in self.pools.values())
+        active = sum(len(self.active(t)) for t in range(1, self.T + 1))
+        total = sum(len(self.all_cuts(t)) for t in range(1, self.T + 1))
         return active, total
