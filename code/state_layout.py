@@ -16,8 +16,8 @@ import numpy as np
 
 class StateLayout:
     def __init__(self, N_R: int, G: int, L: int):
-        if L < 2:
-            raise ValueError(f"当前实现要求 L ≥ 2（在途管 L−1 ≥ 1），实际 {L}")
+        if L < 1:
+            raise ValueError(f"当前实现要求 L ≥ 1，实际 {L}")
         self.N_R, self.G, self.L = int(N_R), int(G), int(L)
         self.n_I = self.N_R
         self.n_o = (self.L - 1) * self.N_R

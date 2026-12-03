@@ -175,7 +175,8 @@ def main():
     for r in range(NR):
         dn = (prob.N[r] - n_in[:, :, r].sum(axis=2)).sum()
         hold = prob.h / 2.0 * (I_in[:, :, r] + I_out[:, :, r]).sum()
-        order = prob.C * x_in[:, :, Ly.ix_q(r)].sum()
+        quantities = x_in[:, :, Ly.ix_q(r)]
+        order = prob.C * quantities.sum() + prob.fixed_order_cost * np.count_nonzero(quantities > 0.5)
         act = prob.atc / 2.0 * (taup[:, :, r] + taum[:, :, r]).sum()
         print(f"   {r+1:>4} {prob.N[r]:>9,.0f} {dn:>11,.0f} {dn*prob.Cs:>11,.0f} "
               f"{hold:>11,.0f} {order:>11,.0f} {act:>11,.0f}")

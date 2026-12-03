@@ -195,8 +195,13 @@ class ProblemData:
     # ---- 场景池 ----
     pool: list
     seed: int
+    source_pool_size: int | None = None
+    selected_ids: tuple[int, ...] = ()
     # ---- 状态布局 ----
     layout: StateLayout = field(default=None, repr=False)
+    fixed_order_cost: float = 0.0
+    ceil_failure: bool = False
+    floor_failure: bool = False
 
     @property
     def state_dim(self) -> int:
@@ -281,15 +286,22 @@ def DefineProblem(cfg: ProblemConfig) -> ProblemData:
                 raise ValueError(f"仓库 {r+1} 的 n0 不是整数：{n0[r].tolist()}")
 
     P_ref = transition_matrix(cfg.lambda0, G, cfg.p_digits)
-    pool = sample_pool(cfg.lambda0, beta_cov, z_bar, cov, N_R, G,
-                       cfg.dirichlet_s, cfg.p_digits,
-                       cfg.pool_size, cfg.seed)
+    source_n = int(cfg.source_pool_size or cfg.pool_size)
+    full_pool = sample_pool(cfg.lambda0, beta_cov, z_bar, cov, N_R, G,
+                            cfg.dirichlet_s, cfg.p_digits,
+                            source_n, cfg.seed)
+    if cfg.selected_ids:
+        pool = [full_pool[int(i)] for i in cfg.selected_ids]
+    else:
+        pool = full_pool
 
     return ProblemData(
         T=T, G=G, N_R=N_R, L=L, N=N, n0=n0, n0_mode=cfg.n0_mode,
         I0=I0, o0=o0,
         init_mix=init_mix,
         C=cfg.C, h=cfg.h, Cs=cfg.Cs, atc=cfg.atc, tc=cfg.tc,
+        fixed_order_cost=cfg.fixed_order_cost, ceil_failure=cfg.ceil_failure,
+        floor_failure=cfg.floor_failure,
         Qmax=Qmax, Imax=Imax, fleet_tol=cfg.fleet_tol,
         state_round_digits=cfg.state_round_digits,
         state_repair_tol=cfg.state_repair_tol,
@@ -297,6 +309,8 @@ def DefineProblem(cfg: ProblemConfig) -> ProblemData:
         lambda0=cfg.lambda0, dirichlet_s=cfg.dirichlet_s,
         p_digits=cfg.p_digits, beta_cov=beta_cov, z_bar=z_bar,
         cov=cov, P_ref=P_ref, pool=pool, seed=cfg.seed,
+        source_pool_size=cfg.source_pool_size,
+        selected_ids=tuple(cfg.selected_ids),
         layout=StateLayout(N_R, G, L),
     )
 
@@ -312,6 +326,8 @@ def to_json(prob: ProblemData) -> dict:
         "I0": prob.I0.tolist(), "o0": prob.o0.tolist(),
         "init_mix": prob.init_mix.tolist(),
         "C": prob.C, "h": prob.h, "Cs": prob.Cs, "atc": prob.atc, "tc": prob.tc,
+        "fixed_order_cost": prob.fixed_order_cost, "ceil_failure": prob.ceil_failure,
+        "floor_failure": prob.floor_failure,
         "Qmax": prob.Qmax.tolist(), "Imax": prob.Imax.tolist(),
         "fleet_tol": prob.fleet_tol,
         "state_round_digits": prob.state_round_digits,
@@ -323,6 +339,8 @@ def to_json(prob: ProblemData) -> dict:
         "beta_cov": prob.beta_cov.tolist(), "z_bar": prob.z_bar.tolist(),
         "cov": prob.cov, "P_ref": prob.P_ref.tolist(),
         "seed": prob.seed,
+        "source_pool_size": prob.source_pool_size,
+        "selected_ids": list(prob.selected_ids),
         "pool": [[z.tolist(), th.tolist()] for z, th in prob.pool],
     }
 
@@ -339,6 +357,9 @@ def from_json(d: dict) -> ProblemData:
         I0=np.asarray(d["I0"], dtype=float),
         o0=np.asarray(d["o0"], dtype=float),
         init_mix=np.asarray(d["init_mix"], dtype=float),
+        fixed_order_cost=float(d.get("fixed_order_cost", 0)),
+        ceil_failure=bool(d.get("ceil_failure", False)),
+        floor_failure=bool(d.get("floor_failure", False)),
         C=float(d["C"]), h=float(d["h"]), Cs=float(d["Cs"]),
         atc=float(d["atc"]), tc=float(d["tc"]),
         Qmax=np.asarray(d["Qmax"], dtype=np.int64),
@@ -357,6 +378,9 @@ def from_json(d: dict) -> ProblemData:
         pool=[(np.asarray(z, dtype=float), np.asarray(th, dtype=float))
               for z, th in d["pool"]],
         seed=int(d["seed"]),
+        source_pool_size=(int(d["source_pool_size"])
+                          if d.get("source_pool_size") is not None else None),
+        selected_ids=tuple(int(i) for i in d.get("selected_ids", [])),
         layout=StateLayout(N_R, G, L),
     )
 
@@ -369,6 +393,9 @@ def print_summary(prob: ProblemData, out=print) -> None:
     out("=" * 64)
     out(f"T = {prob.T}  G = {G}  N_R = {prob.N_R}  L = {prob.L}  "
         f"pool = {len(prob.pool)}  seed = {prob.seed}  状态维 = {prob.state_dim}")
+    if prob.selected_ids:
+        out(f"场景子集 = {list(prob.selected_ids)}  "
+            f"(源池 {prob.source_pool_size})")
     out(f"机队 N = {prob.N.tolist()}  总数 = {int(prob.N.sum())}  "
         f"init_mix = {prob.init_mix.tolist()}  n0_mode = {prob.n0_mode}  "
         f"n0 = {np.round(prob.n0, 3).tolist()}  I0 = {prob.I0.tolist()}  "

@@ -79,10 +79,10 @@ def read_config(d) -> dict:
 _PROBLEM_KEYS = ("T", "G", "N_R", "L", "N", "Qmax", "Imax", "fleet_tol",
                  "state_round_digits", "state_repair_tol", "init_mix",
                  "n0_mode", "I0",
-                 "C", "h", "Cs", "atc", "tc",
+                 "C", "fixed_order_cost", "ceil_failure", "floor_failure", "h", "Cs", "atc", "tc",
                  "lambda0", "dirichlet_s", "p_digits",
                  "beta_cov", "z_bar", "cov", "priority",
-                 "pool_size", "seed")
+                 "pool_size", "seed", "source_pool_size", "selected_ids")
 
 
 def problem_diff(a, b) -> list[str]:

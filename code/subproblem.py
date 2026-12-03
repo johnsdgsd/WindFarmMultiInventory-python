@@ -60,6 +60,11 @@ class StageSubproblem:
         self.integer_enabled = bool(getattr(cfg, "integer_enabled", False))
         self.integer_scope = str(getattr(cfg, "integer_scope", "none"))
         self.tier2 = self.integer_scope == "tier2_full"
+        self._directional_failure_rounding = prob.ceil_failure or prob.floor_failure
+        if (prob.fixed_order_cost or self._directional_failure_rounding) and not self.tier2:
+            raise ValueError("Fixed order cost and directional failure rounding require tier2_full")
+        self._failure_rounding_rows = []
+        self._failure_rates = None
         self.int_mask = (self.layout.integer_mask(self.integer_scope)
                          if self.integer_enabled
                          else np.zeros(self.layout.dim, dtype=bool))
@@ -114,6 +119,8 @@ class StageSubproblem:
         n_out = [[xout[Ly.ix_n(r, i)] for i in range(G)] for r in range(N_R)]
         q_in = [xin[Ly.ix_q(r)] for r in range(N_R)]
         q_out = [xout[Ly.ix_q(r)] for r in range(N_R)]
+        # L=1: 上期订单本期直接到货，没有在途层。
+        incoming = q_in if L == 1 else o_in[0]
 
         # 未来成本变量：base 里先放 theta0；多割 group 按需懒创建。
         self._theta = m.addVar(lb=-INF, ub=INF, obj=0.0, name="theta")
@@ -182,11 +189,15 @@ class StageSubproblem:
                     for j in range(i + 1, G + 1):
                         expr = quicksum(self.N[r][i][k]
                                         for k in range(j, G + 1))
-                        row = m.addConstr(
-                            expr, COPT.LESS_EQUAL,
-                            0.5, name=f"Tail_{r}_{i}_{j}")
-                        # 单行范围：下界 -0.5，上界 0.5−ε；set_scene 只改 n 的系数。
-                        m.setInfo(COPT.Info.LB, [row], -0.5)
+                        lo, hi = -0.5, 0.5
+                        if i == G - 1:
+                            if prob.ceil_failure:
+                                lo, hi = 0.0, 1.0
+                            elif prob.floor_failure:
+                                lo, hi = -1.0, 0.0
+                        row = m.addConstr(expr, COPT.LESS_EQUAL, hi,
+                                          name=f"Tail_{r}_{i}_{j}")
+                        m.setInfo(COPT.Info.LB, [row], lo)
                         self._tail_rows[(r, i, j)] = row
                         self._note_state(f"Tail_{r}_{i}_{j}",
                                          [(Ly.ix_n(r, i), 0.0)])
@@ -219,10 +230,12 @@ class StageSubproblem:
         # ---- 发送/主动调拨/库存/在途/容量（原样保留）----
         for r in range(N_R):
             m.addConstr(S_end[r] - I_in[r]
-                        + quicksum(y[s][r] for s in range(N_R)) - o_in[0][r] == 0.0,
+                        + quicksum(y[s][r] for s in range(N_R))
+                        - incoming[r] == 0.0,
                         name=f"send_def_{r}")
+            incoming_idx = (Ly.ix_q(r) if L == 1 else Ly.ix_o(0, r))
             self._note_state(f"send_def_{r}", [(Ly.ix_I(r), -1.0),
-                                               (Ly.ix_o(0, r), -1.0)])
+                                               (incoming_idx, -1.0)])
 
         m.addConstr(quicksum(tau) == 0.0, name="tau_bal")
         for r in range(N_R):
@@ -233,20 +246,31 @@ class StageSubproblem:
 
         for r in range(N_R):
             m.addConstr(I_out[r] - S_end[r] - tau[r] == 0.0, name=f"inv_{r}")
-        for l in range(L - 2):
+        if L >= 2:
+            for l in range(L - 2):
+                for r in range(N_R):
+                    m.addConstr(o_out[l][r] - o_in[l + 1][r] == 0.0,
+                                name=f"pipe_{l}_{r}")
+                    self._note_state(f"pipe_{l}_{r}", [(Ly.ix_o(l + 1, r), -1.0)])
             for r in range(N_R):
-                m.addConstr(o_out[l][r] - o_in[l + 1][r] == 0.0,
-                            name=f"pipe_{l}_{r}")
-                self._note_state(f"pipe_{l}_{r}", [(Ly.ix_o(l + 1, r), -1.0)])
-        for r in range(N_R):
-            m.addConstr(o_out[L - 2][r] - q_in[r] == 0.0, name=f"pipe_last_{r}")
-            self._note_state(f"pipe_last_{r}", [(Ly.ix_q(r), -1.0)])
+                m.addConstr(o_out[L - 2][r] - q_in[r] == 0.0,
+                            name=f"pipe_last_{r}")
+                self._note_state(f"pipe_last_{r}", [(Ly.ix_q(r), -1.0)])
         for r in range(N_R):
             m.addConstr(I_out[r] + quicksum(o_out[l][r] for l in range(L - 1))
                         + q_out[r] <= float(prob.Imax[r]), name=f"cap_{r}")
 
         # ---- 目标：采购 + 持有 + 停机 + 主动调拨 + 被动调拨 ----
         order = prob.C * quicksum(q_in)
+        if prob.fixed_order_cost:
+            setup = [m.addVar(vtype=COPT.BINARY, name=f"order_setup_{r}") for r in range(N_R)]
+            for r, flag in enumerate(setup):
+                m.addConstr(q_in[r] - float(prob.Qmax[r]) * flag <= 0,
+                            name=f"setup_upper_{r}")
+                m.addConstr(q_in[r] - flag >= 0, name=f"setup_lower_{r}")
+                self._note_state(f"setup_upper_{r}", [(Ly.ix_q(r), 1.0)])
+                self._note_state(f"setup_lower_{r}", [(Ly.ix_q(r), 1.0)])
+            order += prob.fixed_order_cost * quicksum(setup)
         holding = prob.h / 2.0 * quicksum(I_in[r] + I_out[r] for r in range(N_R))
         downtime_const = prob.Cs * float(np.sum(prob.N))
         downtime = downtime_const - prob.Cs * quicksum(
@@ -492,6 +516,47 @@ class StageSubproblem:
         self._state_vec = lo
         return self
 
+    def _set_failure_rounding(self, theta):
+        ly = self.layout
+        if np.any(theta[:, :-1, -1]):
+            raise ValueError("Directional failure rounding requires failures only from the last running grade")
+        rates = tuple(theta[:, -1, -1])
+        if rates == self._failure_rates:
+            return
+        m = self.model
+        if self._failure_rounding_rows:
+            rows, variables = self._failure_rounding_rows
+            m.remove(rows)
+            if variables:
+                m.remove(variables)
+        rows, variables = [], []
+        round_failure = np.ceil if self.prob_data.ceil_failure else np.floor
+        for r, rate in enumerate(rates):
+            cap = int(self.prob_data.N[r])
+            counts = round_failure(rate * np.arange(cap + 1)).astype(int)
+            thresholds = np.searchsorted(counts, np.arange(1, counts[-1] + 1))
+            failure = self.N[r][-1][-1]
+            health = self.x_in[ly.ix_n(r, ly.G - 1)]
+            flags = [m.addVar(vtype=COPT.BINARY, name=f"failure_step_{r}_{k}")
+                     for k in range(len(thresholds))]
+            variables.extend(flags)
+            if not flags:
+                rows.append(m.addConstr(failure == 0))
+                continue
+            # Ordered flags select one interval of integer health counts.
+            edges = np.r_[0, thresholds, cap + 1]
+            rows.extend(m.addConstr(a >= b) for a, b in zip(flags, flags[1:]))
+            rows.append(m.addConstr(failure == quicksum(flags)))
+            health_lo = quicksum(int(w) * z for w, z in zip(np.diff(edges[:-1]), flags))
+            health_hi = int(edges[1] - 1) + quicksum(
+                int(w) * z for w, z in zip(np.diff(edges[1:]), flags))
+            rows.append(m.addConstr(health >= health_lo, name=f"failure_health_lo_{r}"))
+            rows.append(m.addConstr(health <= health_hi, name=f"failure_health_hi_{r}"))
+            for sense in ("lo", "hi"):
+                self._note_state(f"failure_health_{sense}_{r}", [(ly.ix_n(r, ly.G - 1), 1.0)])
+        self._failure_rounding_rows = rows, variables
+        self._failure_rates = rates
+
     def set_scene(self, scene) -> "StageSubproblem":
         """按场景把 Θ 写入 Ndef 行的系数：N - Θ n_in = 0。
 
@@ -507,6 +572,8 @@ class StageSubproblem:
             raise ValueError(f"Θ 形状 {th.shape} ≠ {(Ly.N_R, Ly.G, Ly.G + 1)}")
         m = self.model
         if self.tier2:
+            if self._directional_failure_rounding:
+                self._set_failure_rounding(th)
             ct = tail_cdf(th)
             for r in range(Ly.N_R):
                 for i in range(Ly.G):
@@ -606,7 +673,8 @@ class StageSubproblem:
     def solve_lift(self, pi, *, time_limit: float, rel_gap: float,
                    abs_gap: float = 0.0, safety_margin: float = 1e-6,
                    value: str = "exact",
-                   warm_values=None, warm_source: str = "lp") -> float | None:
+                   warm_values=None, warm_source: str = "lp",
+                   release_integrality: bool = False) -> float | None:
         """固定 LP 斜率 pi 的 Lagrangian 整数截距（Strengthened Benders）。
 
         解 min_{x_in free, integer} [f(z) - pi·x_in]；只临时释放 x_in 并
@@ -636,6 +704,7 @@ class StageSubproblem:
         # 起点：默认当前 LP/MIP 解；也可由调用方给上一轮 lift 解等。
         all_vars = list(m.getVars())
         all_vals = ce.values(m, all_vars)
+        old_types = [v.getType() for v in xin]
         start_ok = False
         start = None
         if warm_values is not None:
@@ -651,6 +720,8 @@ class StageSubproblem:
             start = [float(v) for v in all_vals]
         info = None
         try:
+            if release_integrality:
+                m.setVarType(xin, [COPT.CONTINUOUS] * self.layout.dim)
             m.setInfo(COPT.Info.LB, xin, [0.0] * self.layout.dim)
             m.setInfo(COPT.Info.UB, xin, [float(v) for v in ub])
             m.setInfo(COPT.Info.Obj, xin,
@@ -691,6 +762,8 @@ class StageSubproblem:
             m.setInfo(COPT.Info.UB, xin, [float(v) for v in xbar])
             m.setInfo(COPT.Info.Obj, xin,
                       [float(v) for v in cs])
+            if release_integrality:
+                m.setVarType(xin, old_types)
         b = None if info is None else info.get("value")
         if b is None:
             return None

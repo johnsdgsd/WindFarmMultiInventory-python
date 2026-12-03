@@ -89,7 +89,13 @@ class ProblemConfig:
     # 场景池
     pool_size: int
     seed: int
+    # 可选：从更大的源池里按 0-based ID 选子集
+    source_pool_size: int | None = None
+    selected_ids: tuple[int, ...] = ()
     # 可选
+    fixed_order_cost: float = 0.0
+    ceil_failure: bool = False
+    floor_failure: bool = False
     priority: dict | None = None
     # 来源留痕（拷贝进结果目录时用）
     source_path: Path | None = field(default=None, repr=False)
@@ -98,14 +104,18 @@ class ProblemConfig:
         self._check()
 
     def _check(self) -> None:
+        if self.ceil_failure and self.floor_failure:
+            raise ValueError("Select only one failure rounding direction")
+        if not 0 <= self.fixed_order_cost < float("inf"):
+            raise ValueError("fixed_order_cost must be finite and nonnegative")
         if self.T <= 0:
             raise ValueError(f"[dimension] T 必须为正，实际 {self.T}")
         if self.G < 2:
             raise ValueError(f"[dimension] G（运行等级数）必须 ≥ 2，实际 {self.G}")
         if self.N_R <= 0:
             raise ValueError(f"[dimension] N_R 必须为正，实际 {self.N_R}")
-        if self.L < 2:
-            raise ValueError(f"[dimension] 当前实现要求 L ≥ 2（在途管 L−1 ≥ 1），实际 {self.L}")
+        if self.L < 1:
+            raise ValueError(f"[dimension] 当前实现要求 L ≥ 1，实际 {self.L}")
 
         for name in ("N", "Qmax", "Imax"):
             v = getattr(self, name)
@@ -167,6 +177,29 @@ class ProblemConfig:
 
         if self.pool_size < 2:
             raise ValueError(f"[scenario] pool_size 至少为 2，实际 {self.pool_size}")
+        ids = tuple(int(i) for i in self.selected_ids)
+        if len(set(ids)) != len(ids):
+            raise ValueError("[scenario] selected_ids 不得重复")
+        if ids:
+            if self.source_pool_size is None:
+                raise ValueError(
+                    "[scenario] selected_ids 需要同时设置 source_pool_size")
+            if int(self.source_pool_size) < 2:
+                raise ValueError(
+                    f"[scenario] source_pool_size 至少为 2，"
+                    f"实际 {self.source_pool_size}")
+            if len(ids) != self.pool_size:
+                raise ValueError(
+                    f"[scenario] selected_ids 数量 {len(ids)} ≠ "
+                    f"pool_size={self.pool_size}")
+            if min(ids) < 0 or max(ids) >= int(self.source_pool_size):
+                raise ValueError(
+                    f"[scenario] selected_ids 必须在 0.."
+                    f"{int(self.source_pool_size)-1} 内")
+        elif self.source_pool_size is not None:
+            raise ValueError(
+                "[scenario] 设置 source_pool_size 时必须同时给 selected_ids")
+        self.selected_ids = ids
 
         if self.priority is not None:
             keys = sorted(int(k) for k in self.priority)
@@ -205,6 +238,9 @@ def load_problem_config(path) -> ProblemConfig:
         I0=[float(v) for v in _opt(fleet, "I0", [0.0] * N_R,
                                    "problem.toml/fleet")],
         C=float(_req(cost, "C", "problem.toml/cost")),
+        fixed_order_cost=float(cost.get("fixed_order_cost", 0)),
+        ceil_failure=bool(deg.get("ceil_failure", False)),
+        floor_failure=bool(deg.get("floor_failure", False)),
         h=float(_req(cost, "h", "problem.toml/cost")),
         Cs=float(_req(cost, "Cs", "problem.toml/cost")),
         atc=float(_req(cost, "atc", "problem.toml/cost")),
@@ -218,6 +254,9 @@ def load_problem_config(path) -> ProblemConfig:
              for k in ("mu_T", "sigma_T", "lambda", "alpha_L", "beta_L")},
         pool_size=int(_req(scen, "pool_size", "problem.toml/scenario")),
         seed=int(_req(scen, "seed", "problem.toml/scenario")),
+        source_pool_size=(int(scen["source_pool_size"])
+                          if "source_pool_size" in scen else None),
+        selected_ids=tuple(int(i) for i in scen.get("selected_ids", [])),
         priority={int(k): [int(x) for x in v] for k, v in prio.items()} if prio else None,
         source_path=path,
     )
@@ -306,6 +345,7 @@ class CutLiftConfig:
     safety_margin: float = 1e-6
     lb_gain_threshold: float = 20.0
     min_round: int = 50
+    release_integrality: bool = False
     # 提升 MIP 的热启动与成本控制（默认复现旧行为）
     warm_start: str = "lp"
     warm_cache: bool = False
@@ -414,6 +454,7 @@ class CutLiftConfig:
             extra += f"  point_prob={self.point_prob:g}"
         return (f"on  scope={scope}  mode={self.mode}  value={self.value}  "
                 f"time_limit={self.time_limit:g}s  rel_gap={self.rel_gap:g}"
+                f"  release_integrality={self.release_integrality}"
                 + (f"  threshold={self.lb_gain_threshold:g}  min_round={self.min_round}"
                    if self.mode == "stagnation" else "")
                 + extra)
@@ -669,6 +710,8 @@ class SolverConfig:
     integer: IntegerConfig
     importance_sampling: ImportanceSamplingConfig
     cut_lift: CutLiftConfig
+    bandit_duality: bool
+    bandit_atol: float
     backward_scan: BackwardScanConfig
     cut_cap: CutCapConfig
     forward_start: ForwardStartConfig
@@ -840,6 +883,12 @@ class SolverConfig:
         if self.lb_time_limit <= 0:
             raise ValueError(f"[numerics] lb_time_limit 必须为正，"
                              f"实际 {self.lb_time_limit}")
+        if self.bandit_atol < 0:
+            raise ValueError(f"[training] bandit_atol 不得为负，"
+                             f"实际 {self.bandit_atol}")
+        if self.bandit_duality and not self.cut_lift_enabled:
+            raise ValueError(
+                "[training] bandit_duality=true 需要 [cut_lift].enabled=true")
 
     def stage_block_desc(self) -> str:
         if not self.stage_block_adaptive:
@@ -870,6 +919,8 @@ class SolverConfig:
             f"  整数 {self.integer.describe()}"
             f"  重要性采样 {self.importance_sampling.describe()}"
             f"  割提升 {self.cut_lift.describe()}"
+            f"  BanditDuality {'on' if self.bandit_duality else 'off'}"
+            f"（atol={self.bandit_atol:g}）"
             f"  时限 {self.max_train_seconds or '不限'} s",
             f"并行   进程 {self.n_processes}  每进程 COPT 线程 {self.threads_per_process}",
             f"仿真   路径 {self.n_simulations}  块大小 {self.chunk_size}",
@@ -944,6 +995,9 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
                                          "solver.toml/cut_lift")),
             min_round=int(_opt(cl_raw, "min_round", 50,
                                "solver.toml/cut_lift")),
+            release_integrality=bool(_opt(
+                cl_raw, "release_integrality", False,
+                "solver.toml/cut_lift")),
             warm_start=str(_opt(cl_raw, "warm_start", "lp",
                                 "solver.toml/cut_lift")),
             warm_cache=bool(_opt(cl_raw, "warm_cache", False,
@@ -1123,6 +1177,10 @@ def load_solver_config(path, *, resolve: bool = True) -> SolverConfig:
         integer=integer,
         importance_sampling=importance,
         cut_lift=cut_lift,
+        bandit_duality=bool(_opt(tr, "bandit_duality", False,
+                                 "solver.toml/training")),
+        bandit_atol=float(_opt(tr, "bandit_atol", 1e-6,
+                               "solver.toml/training")),
         backward_scan=backward_scan,
         cut_cap=cut_cap,
         forward_start=forward_start,

@@ -22,6 +22,7 @@ import numpy as np
 
 from .cut import Cut, pack, trivial_cut
 from .cut_pool import CutPool
+from .bandit import BanditDuality
 from .multicut import build_groups, group_average, theta_specs
 
 
@@ -99,6 +100,7 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
     lift_rel = float(getattr(lcfg, "rel_gap", 0.0))
     lift_abs = float(getattr(lcfg, "abs_gap", 0.0))
     lift_margin = float(getattr(lcfg, "safety_margin", 1e-6))
+    lift_release = bool(getattr(lcfg, "release_integrality", False))
     lift_warm = str(getattr(lcfg, "warm_start", "lp"))
     lift_warm_cache = bool(getattr(lcfg, "warm_cache", False))
     lift_cache_max = int(getattr(lcfg, "warm_cache_max", 512))
@@ -444,7 +446,8 @@ def _worker_main(wid, prob, make_sub, cfg, T, initial_state, initial_cuts,
                                 beta_j, time_limit=lift_time,
                                 rel_gap=lift_rel, abs_gap=lift_abs,
                                 safety_margin=lift_margin, value=lift_value,
-                                warm_values=warm_vals, warm_source=warm_src)
+                                warm_values=warm_vals, warm_source=warm_src,
+                                release_integrality=lift_release)
                             linfo = sub.last_lift_info
                             if linfo is not None:
                                 lift_stats["time_s"] += float(
@@ -632,6 +635,16 @@ class AsyncIterationEngine:
         self._cl_threshold = float(
             getattr(self.cut_lift_cfg, "lb_gain_threshold", 20.0))
         self._cl_min_round = int(getattr(self.cut_lift_cfg, "min_round", 50))
+        self.bandit_enabled = bool(getattr(cfg, "bandit_duality", False))
+        if self.bandit_enabled and not self.cut_lift_enabled:
+            raise ValueError(
+                "bandit_duality=true 需要 [cut_lift].enabled=true")
+        self.bandit = (BanditDuality(
+            seed=int(cfg.seed),
+            atol=float(getattr(cfg, "bandit_atol", 1e-6)))
+            if self.bandit_enabled else None)
+        self._iter_arm = {}
+        self._bandit_log = []
         self.n_lift_cuts = 0
         self.n_lift_mip = 0
         self.n_lift_fallback = 0
@@ -757,6 +770,12 @@ class AsyncIterationEngine:
             return (elapsed % (lp_s + lift_s)) >= lp_s
         return False
 
+    def _arm_now(self, k: int) -> str:
+        """Bandit 开启时由控制器选臂；关闭时沿用 cut_lift 规则。"""
+        if self.bandit_enabled:
+            return self.bandit.current_arm
+        return "strengthened" if self._lift_now(k) else "continuous"
+
     def _plain_delta(self, wid: int):
         """worker 尚未持有的割，以及主进程已经删掉的割。"""
         seen = self._view_uids[wid]
@@ -821,9 +840,11 @@ class AsyncIterationEngine:
                        for _ in range(self.paths_per_task)]
         blk = self._block_size_now()
         self._iter_block[int(k)] = blk
+        arm = self._arm_now(k)
+        self._iter_arm[int(k)] = arm
         self._task_q[wid].put(
-            ("iter", k, scene_paths, deltas, deletions, self._lift_now(k),
-             blk, int(self._pool_version.value)))
+            ("iter", k, scene_paths, deltas, deletions,
+             arm == "strengthened", blk, int(self._pool_version.value)))
 
     def _dispatch_julia(self, wid: int, k: int):
         new_cuts, activate, deactivate = self._julia_delta(wid)
@@ -832,9 +853,11 @@ class AsyncIterationEngine:
                        for _ in range(self.paths_per_task)]
         blk = self._block_size_now()
         self._iter_block[int(k)] = blk
+        arm = self._arm_now(k)
+        self._iter_arm[int(k)] = arm
         self._task_q[wid].put(
             ("iterj", k, scene_paths, new_cuts, activate, deactivate,
-             self._lift_now(k), blk, int(self._pool_version.value)))
+             arm == "strengthened", blk, int(self._pool_version.value)))
 
     def _merge(self, wid: int, new_cuts):
         if self.cut_pool is not None:
@@ -886,6 +909,15 @@ class AsyncIterationEngine:
             self.cuts[t] = self.cut_pool.active(t)
             n += len(self.cuts[t])
         return n
+
+    def restore_bandit(self, meta: dict | None) -> None:
+        """续训时恢复 Bandit 的奖励/当前臂状态。"""
+        if not self.bandit_enabled or not meta:
+            return
+        b = meta.get("bandit_duality")
+        if isinstance(b, dict) and b.get("arms"):
+            self.bandit = BanditDuality.from_meta(
+                b, seed=int(self.cfg.seed))
 
     def seed_initial_cuts(self, cuts_by_stage) -> int:
         """从割文件建立起始割池；必须在 train() 前调用。
@@ -1113,7 +1145,9 @@ class AsyncIterationEngine:
                     "n_warm_ok": self.n_lift_warm_ok,
                     "lift_rounds": list(self._lift_rounds),
                     "lift_gains": list(self._lift_gains),
-                }}
+                },
+                "bandit_duality": (self.bandit.meta()
+                                   if self.bandit is not None else None)}
 
     def checkpoint(self):
         if self.results_dir is None:
@@ -1203,7 +1237,14 @@ class AsyncIterationEngine:
                 elapsed = time.time() - t0
                 blk = self._iter_block.pop(int(k), self._block_size_now())
                 self._block_hist[str(blk)] = self._block_hist.get(str(blk), 0) + 1
+                arm_used = self._iter_arm.pop(int(k), None)
+                bandit_rec = None
+                if self.bandit_enabled:
+                    bandit_rec = self.bandit.observe(lb, elapsed, arm_used)
+                    self._bandit_log.append(dict(bandit_rec, iter=int(k)))
                 rec = {"iter": int(k), "lb": lb,
+                       "arm_used": arm_used,
+                       "bandit": bandit_rec,
                        "lb_strict": self.lb_strict_last,
                        "sim": float(total),
                        "time": elapsed, "solves": self.n_solves,

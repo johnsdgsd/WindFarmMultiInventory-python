@@ -29,11 +29,12 @@ def out_state(Ly, x_in, rec) -> np.ndarray:
     """由 x_in 与决策重建期末状态（末期没有下一期可借时也用这个）。"""
     xo = np.empty(Ly.dim)
     xo[:Ly.n_I] = np.asarray(rec["I_out"], float)
-    o = np.empty((Ly.L - 1, Ly.N_R))
-    for l in range(Ly.L - 2):
-        o[l] = Ly.o(x_in)[l + 1]
-    o[Ly.L - 2] = Ly.q(x_in)                      # pipe_last: o_out[L−2] = q_in
-    xo[Ly.off_o:Ly.off_o + Ly.n_o] = o.ravel()
+    if Ly.L > 1:
+        o = np.empty((Ly.L - 1, Ly.N_R))
+        for l in range(Ly.L - 2):
+            o[l] = Ly.o(x_in)[l + 1]
+        o[Ly.L - 2] = Ly.q(x_in)                  # pipe_last: o_out[L−2] = q_in
+        xo[Ly.off_o:Ly.off_o + Ly.n_o] = o.ravel()
     xo[Ly.off_n:Ly.off_n + Ly.n_n] = np.asarray(rec["n_out"], float).ravel()
     xo[Ly.off_q:Ly.off_q + Ly.n_q] = np.asarray(rec["q"], float)
     return xo
@@ -57,7 +58,7 @@ def cost_terms(prob, Ly, x_in, rec) -> np.ndarray:
     taup = np.asarray(rec["taup"], float)
     taum = np.asarray(rec["taum"], float)
     return np.array([
-        prob.C * q_in.sum(),
+        prob.C * q_in.sum() + prob.fixed_order_cost * np.count_nonzero(q_in > 0.5),
         prob.h / 2.0 * (I_in.sum() + I_out.sum()),
         prob.Cs * (prob.N.sum() - n_in.sum()),
         prob.atc / 2.0 * (taup.sum() + taum.sum()),
@@ -125,10 +126,12 @@ def check_stage(prob, Ly, x, xo, q_out, taup, taum, S, y, scene_idx, ub,
     dem_dev = float(np.maximum(Y + N[:, :, :G].sum(axis=(1, 2)) - cap, 0).max())
     fleet_dev = float(np.maximum(n_in.sum(axis=1) - cap, 0).max())
 
-    o_out_calc = np.empty_like(o_in)
-    for l in range(L - 2):
-        o_out_calc[l] = o_in[l + 1]
-    o_out_calc[L - 2] = q_in
+    incoming = q_in if L == 1 else o_in[0]
+    if L > 1:
+        o_out_calc = np.empty_like(o_in)
+        for l in range(L - 2):
+            o_out_calc[l] = o_in[l + 1]
+        o_out_calc[L - 2] = q_in
 
     d = {
         "pas": float(np.maximum(y.sum(axis=0) - I_in, 0).max()),
@@ -140,15 +143,17 @@ def check_stage(prob, Ly, x, xo, q_out, taup, taum, S, y, scene_idx, ub,
         "结构零": zero_dev,
         "F_new": f_dev,
         "W守恒": w_dev,
-        "send_def": float(np.abs(S - (I_in - y.sum(axis=0) + o_in[0])).max()),
+        "send_def": float(np.abs(S - (I_in - y.sum(axis=0) + incoming)).max()),
         "tau_bal": float(abs(tau.sum())),
         "tau_lo": float(np.maximum(-(S + tau), 0).max()),
         "tau_hi": float(np.maximum(S + tau - prob.Imax, 0).max()),
         "tau_src": float(np.maximum(tau - (S.sum() - S), 0).max()),
         "inv": float(np.abs(I_out - (S + tau)).max()),
-        "pipe": max((float(np.abs(o_out[l] - o_in[l + 1]).max())
-                     for l in range(L - 2)), default=0.0),
-        "pipe_last": float(np.abs(o_out[L - 2] - q_in).max()),
+        "pipe": (max((float(np.abs(o_out[l] - o_in[l + 1]).max())
+                      for l in range(L - 2)), default=0.0)
+                 if L > 1 else 0.0),
+        "pipe_last": (float(np.abs(o_out[L - 2] - q_in).max())
+                      if L > 1 else 0.0),
         "cap": float(np.maximum(I_out + o_out.sum(axis=0) + q_out - prob.Imax,
                                 0).max()),
         "界.下": float(np.maximum(-x, 0).max()),
@@ -162,10 +167,15 @@ def check_stage(prob, Ly, x, xo, q_out, taup, taum, S, y, scene_idx, ub,
             for i in range(G):
                 for j in range(i + 1, G + 1):
                     t = float(N[r, i, j:].sum())
-                    tail_err = max(tail_err,
-                                   abs(t - float(ct[r, i, j]) * float(n_in[r, i])))
-        # 取整带是 ±0.5；只把超过 0.5 的部分上报为违约量。
-        d["尾取整"] = max(0.0, tail_err - 0.5)
+                    center = float(ct[r, i, j]) * float(n_in[r, i])
+                    if prob.ceil_failure and i == G - 1:
+                        err = abs(t - np.ceil(center))
+                    elif prob.floor_failure and i == G - 1:
+                        err = abs(t - np.floor(center))
+                    else:
+                        err = max(0.0, abs(t - center) - 0.5)
+                    tail_err = max(tail_err, err)
+        d["尾取整"] = tail_err
 
     if integer_mode:
         mask = Ly.integer_mask(integer_scope)

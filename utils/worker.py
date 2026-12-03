@@ -191,7 +191,9 @@ def backward_point_task(task):
                     rel_gap=float(lcfg.rel_gap),
                     abs_gap=float(lcfg.abs_gap),
                     safety_margin=float(lcfg.safety_margin),
-                    value=lift_value)
+                    value=lift_value,
+                    release_integrality=bool(getattr(
+                        lcfg, "release_integrality", False)))
                 if nu is None:
                     nu = lp_obj - float(beta @ x)
                     n_fb += 1
