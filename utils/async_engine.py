@@ -686,6 +686,7 @@ class AsyncIterationEngine:
         # 完成顺序会让全局列表的追加顺序与本 worker 的本地顺序不同。
         self._view_uids = []
         # julia 模式额外区分“已缓存”和“当前活跃”，前者需要保留以支持复活。
+        # 活跃状态必须按阶段分开：每个 worker 的每个阶段各一个集合。
         self._view_all = []
         self._view_active = []
         self._lb_sub = None
@@ -707,7 +708,7 @@ class AsyncIterationEngine:
             self._proc.append(p)
             self._view_uids.append({c.uid for lst in initial for c in lst})
             self._view_all.append({c.uid for lst in initial for c in lst})
-            self._view_active.append({c.uid for lst in initial for c in lst})
+            self._view_active.append([{c.uid for c in lst} for lst in initial])
 
     def _block_size_now(self) -> int:
         if not self._stage_block_adaptive:
@@ -776,12 +777,14 @@ class AsyncIterationEngine:
     def _julia_delta(self, wid: int):
         """同步“全部割缓存”和“当前活跃割”两类增量。"""
         seen_all = self._view_all[wid]
-        seen_active = self._view_active[wid]
         new_cuts, activate, deactivate = [], [], []
         for t in range(self.T + 2):
             active_now = ([] if t == 0 or t > self.T
                           else self.cut_pool.active(t))
             active_ids = {c.uid for c in active_now}
+            # 活跃状态按阶段分开记录；否则跨阶段 UID 会被写进删除列表，
+            # worker 按阶段应用时全部命中不了，活跃割永远删不掉。
+            seen_active = self._view_active[wid][t]
             # 只把“新且当前活跃”的割发给 worker；缓存中的非活跃割等复活时再发。
             new = []
             for c in active_now:
@@ -854,8 +857,8 @@ class AsyncIterationEngine:
     def _merge_julia(self, wid: int, new_cuts):
         # 源 worker 自己把新割加入了本地活跃池；主进程随后按 Julia 规则筛选。
         seen_all = self._view_all[wid]
-        seen_active = self._view_active[wid]
         for t in range(self.T + 2):
+            seen_active = self._view_active[wid][t]
             for c in new_cuts[t]:
                 seen_all.add(c.uid)
                 seen_active.add(c.uid)   # worker 生成时立即加入活跃池
