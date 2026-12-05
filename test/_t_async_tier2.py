@@ -109,6 +109,10 @@ def main():
         cuts = (eng.cut_pool.all_by_stage()
                 if eng.cut_pool is not None else eng.cuts)
         save_cuts(d, cuts[:eng.T + 1], eng.meta())
+        active = (eng.cut_pool.active_by_stage()
+                  if eng.cut_pool is not None else eng.cuts)
+        save_cuts(d, active[:eng.T + 1], eng.meta(),
+                  name="cuts_active.json")
         lb = eng.lower_bound()
         text = "\n".join([
             f"结果目录    : {d}",

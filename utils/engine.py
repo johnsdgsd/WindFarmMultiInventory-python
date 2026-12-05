@@ -498,7 +498,12 @@ class SDDPEngine:
             return None
         cuts = (self.cut_pool.all_by_stage()
                 if self.cut_pool is not None else self.cuts)
-        return save_cuts(self.results_dir, cuts, self.meta())
+        path = save_cuts(self.results_dir, cuts, self.meta())
+        active = (self.cut_pool.active_by_stage()
+                  if self.cut_pool is not None else self.cuts)
+        save_cuts(self.results_dir, active, self.meta(),
+                  name="cuts_active.json")
+        return path
 
     def meta(self) -> dict:
         return {"T": self.T, "state_dim": self.state_dim, "seed": self.seed,

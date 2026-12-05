@@ -114,14 +114,16 @@ class Dump:
         return Ly.upper(prob)
 
 
-def main(dir_arg: str, n_paths: int, chunk_size: int | None):
+def main(dir_arg: str, n_paths: int, chunk_size: int | None,
+         *, active_cuts: bool = False, suffix: str = ""):
     d = Path(dir_arg)
     if not d.is_absolute():
         d = ROOT / d
     if not has_configs(d):
         raise SystemExit(f"{d} 里没有 config/problem.toml，不是本版本的结果目录")
 
-    npz = d / f"sim_{n_paths}paths.npz"
+    stem = f"sim_{n_paths}paths{suffix}"
+    npz = d / f"{stem}.npz"
     if npz.exists():
         raise SystemExit(f"{npz.name} 已存在 —— 不覆盖（铁律 1）。换路径数或先改名。")
 
@@ -133,6 +135,7 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
     print(f"结果目录 {d.name}")
     print(f"仿真 {n_paths} 条路径，块大小 {chunk}，种子 {scfg.seed}，"
           f"T={T} G={prob.G} N_R={prob.N_R}")
+    print(f"割口径: {'active cuts' if active_cuts else 'all cached cuts'}")
     if scfg.importance_enabled:
         print("[提示] 仿真使用均匀 MC；训练前向的 IS 不作用于最终 UB。")
 
@@ -144,7 +147,8 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
     dev = 0.0
     t0 = time.time()
     try:
-        cuts, meta_cuts = load_cuts(d, prob.T, prob.state_dim)
+        cut_name = "cuts_active.json" if active_cuts else "cuts.json"
+        cuts, meta_cuts = load_cuts(d, prob.T, prob.state_dim, name=cut_name)
         m_int = bool(meta_cuts.get("integer_mode", False))
         m_scope = str(meta_cuts.get("integer_scope", "none"))
         m_round = str(meta_cuts.get("integer_rounding", "none"))
@@ -203,6 +207,8 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
 
     np.savez_compressed(npz, **dump.a)
     meta = {"dir": d.name, "model": "markov_grade", "schema": 4,
+            "cut_mode": ("active" if active_cuts else "all"),
+            "cuts_file": cut_name,
             "integer_mode": bool(scfg.integer_enabled),
             "integer_scope": str(scfg.integer_scope),
             "integer_rounding": str(scfg.integer_rounding),
@@ -228,7 +234,7 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
                           "atc": prob.atc, "tc": prob.tc},
             "terms_vs_stage_cost_max_dev": dev,
             "audit_violations": bad, "bytes": int(npz.stat().st_size)}
-    (d / f"sim_{n_paths}paths.json").write_text(
+    (d / f"{stem}.json").write_text(
         json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
 
     # ---------------------------------------------------------------- 报告
@@ -277,12 +283,14 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
     A_("— 逐期平均成本（第 1..T 期）—")
     A_("  " + " ".join(f"{v:.4g}" for v in stage_mean))
     A_("")
+    A_(f"割口径        : {('active cuts' if active_cuts else 'all cached cuts')}"
+       f"  ({cut_name})")
     A_(f"数据文件      : {npz.name}  ({npz.stat().st_size/1e6:.1f} MB)")
-    A_(f"元数据        : sim_{n_paths}paths.json")
+    A_(f"元数据        : {stem}.json")
     A_("深入分析      : python analyze_sim.py " + dir_arg)
     text = "\n".join(L_) + "\n"
 
-    rep = d / f"sim_report_{time.strftime('%Y%m%d_%H%M%S')}.txt"
+    rep = d / f"sim_report_{time.strftime('%Y%m%d_%H%M%S')}{suffix}.txt"
     rep.write_text(text, encoding="utf-8")
     print("\n" + text)
     print(f"报告已写: {rep}")
@@ -292,6 +300,27 @@ def main(dir_arg: str, n_paths: int, chunk_size: int | None):
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args:
-        raise SystemExit("用法: python simulate.py <结果目录> [路径数] [块大小]")
-    main(args[0], int(args[1]) if len(args) > 1 else 1000,
-         int(args[2]) if len(args) > 2 else None)
+        raise SystemExit(
+            "用法: python simulate.py <结果目录> [路径数] [块大小] "
+            "[--active-cuts] [--suffix _active]")
+    active = False
+    suffix = ""
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--active-cuts":
+            active = True
+            i += 1
+        elif args[i] == "--suffix":
+            if i + 1 >= len(args):
+                raise SystemExit("--suffix 需要一个值")
+            suffix = args[i + 1]
+            i += 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if not pos:
+        raise SystemExit("缺少结果目录")
+    main(pos[0], int(pos[1]) if len(pos) > 1 else 1000,
+         int(pos[2]) if len(pos) > 2 else None,
+         active_cuts=active, suffix=suffix)
